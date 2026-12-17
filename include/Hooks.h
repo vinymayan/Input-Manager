@@ -36,7 +36,7 @@ void InstallWindowFocusHook() {
             auto mainSingleton = RE::Main::GetSingleton();
 
             if (mainSingleton) {
-                g_hWindow = reinterpret_cast<HWND>(mainSingleton->wnd);
+                g_hWindow = reinterpret_cast<HWND>(mainSingleton->GetMainRuntimeData().wnd);
                 if (!IsWindow(g_hWindow)) g_hWindow = nullptr; 
             }
 

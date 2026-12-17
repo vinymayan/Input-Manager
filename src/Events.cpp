@@ -2,10 +2,20 @@
 #include "logger.h" 
 #include "Settings.h"
 #include "MotionTest.h"
+#include "InputLogic/ButtonEdge.h"
 #include <optional>
 #include <ranges>
 
 namespace PluginLogic {
+
+    namespace {
+        // T054: motivo de aborto de cada cursor, só com logs de debug ligados.
+        void LogSequenceDiagnostics(SequenceMatcher& matcher) {
+            for (const auto& message : matcher.TakeDiagnostics()) {
+                logger::info("[Sequence] {}", message);
+            }
+        }
+    }
 
     KeyManager::KeyManager() :
         _tapScheduler([this](std::stop_token stopToken) {
@@ -20,7 +30,206 @@ namespace PluginLogic {
 
     void KeyManager::RegisterAction(const std::string& name, ComboKey combo, std::function<void()> callback, std::function<void()> releaseCallback) {
         //logger::info("[KeyManager] Registrando acao: '{}' | MainKey: {} | ModKey: {}", name, combo.mainKey, combo.modifierKey);
-        _bindings.push_back({ name, combo, callback, releaseCallback });
+        KeyBinding binding;
+        binding.name = name;
+        binding.combo = combo;
+        binding.callback = std::move(callback);
+        binding.releaseCallback = std::move(releaseCallback);
+        _bindings.push_back(std::move(binding));
+    }
+
+    void KeyManager::RegisterSequence(
+        const std::string& name,
+        SequenceDef def,
+        std::function<void()> callback,
+        std::function<void()> releaseCallback) {
+
+        def.bindingName = name;
+        _sequenceBindings.push_back({
+            name,
+            std::move(def),
+            std::move(callback),
+            std::move(releaseCallback) });
+    }
+
+    void KeyManager::ApplySequences() {
+        std::vector<SequenceDef> definitions;
+        std::vector<uint32_t> relevantPc;
+        std::vector<uint32_t> relevantPad;
+        auto addRelevant = [](std::vector<uint32_t>& keys, uint32_t key) {
+            if (key != 0 && std::find(keys.begin(), keys.end(), key) == keys.end()) {
+                keys.push_back(key);
+            }
+        };
+
+        definitions.reserve(_sequenceBindings.size());
+        for (const auto& sequence : _sequenceBindings) {
+            definitions.push_back(sequence.def);
+        }
+
+        for (auto& binding : _bindings) {
+            auto& keys = binding.combo.isGamepad ? relevantPad : relevantPc;
+            addRelevant(keys, binding.combo.mainKey);
+            addRelevant(keys, binding.combo.modifierKey);
+
+            // Portão de adiamento (R9): binding simples sem modificador cuja
+            // assinatura coincide com o passo 0 de alguma sequência.
+            binding.prefixOfSequences.clear();
+            const bool hasModifier =
+                binding.combo.modifierKey != 0 &&
+                binding.combo.modifierActionType != ActionState::kIgnored;
+            if (hasModifier) {
+                continue;
+            }
+            const int mainState = static_cast<int>(binding.combo.mainActionType);
+            for (std::size_t index = 0; index < _sequenceBindings.size(); ++index) {
+                const auto& def = _sequenceBindings[index].def;
+                if (def.isGamepad != binding.combo.isGamepad || def.steps.empty()) {
+                    continue;
+                }
+                const auto& first = def.steps.front();
+                const bool sameSignature =
+                    first.key == binding.combo.mainKey &&
+                    first.state == mainState &&
+                    (mainState != kStepStateTap ||
+                     std::max(binding.combo.mainTapCount, 1) <= first.count);
+                if (sameSignature) {
+                    binding.prefixOfSequences.push_back(static_cast<int>(index));
+                }
+            }
+        }
+
+        _sequenceMatcher.SetSequences(
+            std::move(definitions),
+            std::move(relevantPc),
+            std::move(relevantPad));
+        PublishSequenceDeadline();
+    }
+
+    void KeyManager::RunSequenceEvent(
+        uint32_t id,
+        KeyEdge edge,
+        bool isGamepad,
+        TimePoint now) {
+
+        if (_sequenceMatcher.Empty()) {
+            return;
+        }
+        _sequenceMatcher.SetDiagnosticsEnabled(ActionMenuUI::showDebugLogs);
+        const auto outcomes = _sequenceMatcher.OnKey(id, edge, isGamepad, now);
+        if (edge == KeyEdge::kUp) {
+            _sequenceMatcher.NotifyKeyReleased(id, isGamepad);
+        }
+        LogSequenceDiagnostics(_sequenceMatcher);
+        HandleSequenceOutcomes(outcomes);
+        PublishSequenceDeadline();
+    }
+
+    void KeyManager::TickSequences() {
+        if (_sequenceMatcher.Empty()) {
+            return;
+        }
+        _sequenceMatcher.SetDiagnosticsEnabled(ActionMenuUI::showDebugLogs);
+        const auto outcomes = _sequenceMatcher.Tick(Clock::now());
+        LogSequenceDiagnostics(_sequenceMatcher);
+        HandleSequenceOutcomes(outcomes);
+        PublishSequenceDeadline();
+    }
+
+    void KeyManager::PublishSequenceDeadline() {
+        const auto next = _sequenceMatcher.NextDeadline();
+        const int64_t ticks = next ? next->time_since_epoch().count() : 0;
+        if (_sequenceDeadlineTicks.exchange(ticks) == ticks) {
+            return;
+        }
+        {
+            // Acorda o scheduler para que ele recalcule o próximo prazo.
+            std::lock_guard lock(_tapMutex);
+            ++_tapScheduleRevision;
+        }
+        _tapCondition.notify_all();
+    }
+
+    bool KeyManager::TryParkSimpleBinding(const KeyBinding& binding, bool needsRelease) {
+        if (binding.prefixOfSequences.empty() || _sequenceMatcher.Empty()) {
+            return false;
+        }
+        const InputOrigin origin{
+            binding.combo.mainKey,
+            binding.combo.isGamepad,
+            _keyStates[binding.combo.mainKey].lastDownTime
+        };
+        if (!_sequenceMatcher.HasActiveCursorFrom(origin) ||
+            !_sequenceMatcher.TryPark(binding.name, origin, needsRelease)) {
+            return false;
+        }
+        if (ActionMenuUI::showDebugLogs) {
+            logger::info("[Sequence] '{}' parked while a sequence can still complete.", binding.name);
+        }
+        PublishSequenceDeadline();
+        return true;
+    }
+
+    void KeyManager::HandleSequenceOutcomes(const std::vector<SequenceOutcome>& outcomes) {
+        for (const auto& outcome : outcomes) {
+            switch (outcome.kind) {
+            case SequenceOutcome::Kind::kFire: {
+                auto it = std::find_if(
+                    _sequenceBindings.begin(),
+                    _sequenceBindings.end(),
+                    [&](const SequenceBinding& sequence) { return sequence.name == outcome.bindingName; });
+                if (it == _sequenceBindings.end()) {
+                    break;
+                }
+                // Supressão no último passo (R9): bindings simples Hold/Press
+                // da mesma tecla não disparam enquanto ela estiver segurada.
+                const auto& last = it->def.steps.back();
+                if (last.state == kStepStateHold) {
+                    _keyStates[last.key].isHeldFired = true;
+                }
+                else if (last.state == kStepStatePress) {
+                    _keyStates[last.key].isPressFired = true;
+                }
+                if (it->callback) {
+                    it->callback();
+                }
+                break;
+            }
+            case SequenceOutcome::Kind::kRelease: {
+                auto it = std::find_if(
+                    _sequenceBindings.begin(),
+                    _sequenceBindings.end(),
+                    [&](const SequenceBinding& sequence) { return sequence.name == outcome.bindingName; });
+                if (it != _sequenceBindings.end() && it->releaseCallback) {
+                    it->releaseCallback();
+                }
+                break;
+            }
+            case SequenceOutcome::Kind::kDeferredFire: {
+                if (ActionMenuUI::showDebugLogs) {
+                    logger::info("[Sequence] Parked '{}' executed: no sequence completed.", outcome.bindingName);
+                }
+                ExecuteCallback(outcome.bindingName);
+                if (outcome.releaseImmediately) {
+                    ExecuteReleaseCallback(outcome.bindingName);
+                }
+                else if (outcome.needsRelease) {
+                    for (auto& binding : _bindings) {
+                        if (binding.name == outcome.bindingName) {
+                            binding.activeHold = true;
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            case SequenceOutcome::Kind::kDeferredDrop:
+                if (ActionMenuUI::showDebugLogs) {
+                    logger::info("[Sequence] Parked '{}' dropped: a sequence completed.", outcome.bindingName);
+                }
+                break;
+            }
+        }
     }
 
     void KeyManager::CancelPendingTaps() {
@@ -38,6 +247,9 @@ namespace PluginLogic {
         _tapPlans.clear();
 
         for (const auto& binding : _bindings) {
+            // Só Tap forma TapPlan. Down/Up (5/6) nunca entram aqui: a
+            // principal não é Tap e o modificador de Down/Up é limitado a
+            // Ignore/Hold/Press (R3, R4).
             const bool mainIsTap = binding.combo.mainActionType == ActionState::kTap;
             const bool modifierIsTap = binding.combo.modifierActionType == ActionState::kTap;
             if (!mainIsTap && !modifierIsTap) {
@@ -386,6 +598,28 @@ namespace PluginLogic {
         }
 
         auto& binding = *bindingIt;
+
+        // Sequências (R9): uma resolução de Tap que chega depois que a
+        // sequência usou esta mesma entrada é descartada; se a sequência
+        // ainda pode completar, o disparo é estacionado.
+        if (binding.combo.mainActionType == ActionState::kTap &&
+            !_sequenceMatcher.Empty()) {
+            const auto stateIt = _keyStates.find(binding.combo.mainKey);
+            if (stateIt != _keyStates.end() &&
+                _sequenceMatcher.IsConsumed(
+                    binding.combo.mainKey,
+                    binding.combo.isGamepad,
+                    stateIt->second.lastDownTime)) {
+                if (ActionMenuUI::showDebugLogs) {
+                    logger::info("[Sequence] '{}' dropped: its input was used by a sequence.", binding.name);
+                }
+                return;
+            }
+            if (TryParkSimpleBinding(binding, false)) {
+                return;
+            }
+        }
+
         ExecuteCallback(binding.name);
 
         if (binding.combo.mainActionType == ActionState::kHold) {
@@ -434,7 +668,14 @@ namespace PluginLogic {
             std::unique_lock lock(_tapMutex);
             const uint64_t observedRevision = _tapScheduleRevision;
 
-            if (_pendingTapSequences.empty()) {
+            // Prazo das sequências (R10): publicado pela thread do jogo.
+            const int64_t sequenceTicks = _sequenceDeadlineTicks.load();
+            std::optional<TimePoint> sequenceDeadline;
+            if (sequenceTicks != 0) {
+                sequenceDeadline = TimePoint(Clock::duration(sequenceTicks));
+            }
+
+            if (_pendingTapSequences.empty() && !sequenceDeadline) {
                 _tapCondition.wait(lock, [&]() {
                     return stopToken.stop_requested() ||
                         _tapScheduleRevision != observedRevision ||
@@ -442,11 +683,17 @@ namespace PluginLogic {
                 });
             }
             else {
-                const auto nextDeadline = std::ranges::min_element(
-                    _pendingTapSequences,
-                    {},
-                    &PendingTapSequence::deadline)->deadline;
-                _tapCondition.wait_until(lock, nextDeadline, [&]() {
+                std::optional<TimePoint> nextDeadline = sequenceDeadline;
+                if (!_pendingTapSequences.empty()) {
+                    const auto tapDeadline = std::ranges::min_element(
+                        _pendingTapSequences,
+                        {},
+                        &PendingTapSequence::deadline)->deadline;
+                    if (!nextDeadline || tapDeadline < *nextDeadline) {
+                        nextDeadline = tapDeadline;
+                    }
+                }
+                _tapCondition.wait_until(lock, *nextDeadline, [&]() {
                     return stopToken.stop_requested() ||
                         _tapScheduleRevision != observedRevision;
                 });
@@ -457,6 +704,17 @@ namespace PluginLogic {
             }
 
             const auto now = Clock::now();
+
+            // O scheduler nunca mexe no reconhecedor: só posta o Tick na
+            // thread do jogo quando o prazo publicado vence.
+            int64_t expectedTicks = _sequenceDeadlineTicks.load();
+            if (expectedTicks != 0 &&
+                TimePoint(Clock::duration(expectedTicks)) <= now &&
+                _sequenceDeadlineTicks.compare_exchange_strong(expectedTicks, 0)) {
+                if (const auto tasks = SKSE::GetTaskInterface()) {
+                    tasks->AddTask([this]() { TickSequences(); });
+                }
+            }
             std::vector<uint64_t> expiredBurstIDs;
             for (const auto& sequence : _pendingTapSequences) {
                 if (sequence.deadline <= now &&
@@ -1100,20 +1358,37 @@ namespace PluginLogic {
                 auto* buttonEvent = static_cast<RE::ButtonEvent*>(e);
                 uint32_t id = GetUnifiedKeyCode(buttonEvent);
                 auto& state = _keyStates[id];
+                // Borda do evento (002): a soltura é "valor <= 0 com a tecla
+                // pressionada", mesmo com tempo segurado 0 (pressão de um
+                // único frame), caso em que IsUp() seria falso.
+                const ButtonEdge edge = ClassifyButtonEdge(
+                    buttonEvent->Value(),
+                    buttonEvent->HeldDuration(),
+                    state.isDown);
                 bool isBusy = _isRecordingMotion || (_testingMotionIndex >= 0);
                 bool completedRelease = false;
                 float releasedPressDuration = 0.0f;
                 if (isBusy) {
-                    if (buttonEvent->IsDown()) state.isDown = true;
-                    else if (buttonEvent->IsUp()) state.isDown = false;
+                    if (edge == ButtonEdge::kDown) state.isDown = true;
+                    else if (edge == ButtonEdge::kUp) state.isDown = false;
                     continue; // Ignora o processamento de macros/callbacks para este evento de botão
                 }
-                if (buttonEvent->IsDown()) {
+                // Estado anterior ao evento: só a transição real
+                // não pressionado -> pressionado conta como Down (R2).
+                const bool wasDown = state.isDown;
+                const bool isGamepadDevice =
+                    buttonEvent->GetDevice() == RE::INPUT_DEVICE::kGamepad;
+                if (edge == ButtonEdge::kDown) {
                     if (!state.isDown) {
                         state.lastDownTime = now;
                         state.isPressFired = false;
                     }
                     state.isDown = true;
+                    // Sequências: o down entra no reconhecedor antes do
+                    // TapPlan e dos bindings simples (T035).
+                    if (!wasDown) {
+                        RunSequenceEvent(id, KeyEdge::kDown, isGamepadDevice, now);
+                    }
                     HandleTapKeyDown(
                         id,
                         buttonEvent->GetDevice() ==
@@ -1136,12 +1411,19 @@ namespace PluginLogic {
                         }
                     }
                 }
-                else if (buttonEvent->IsUp()) {
+                else if (edge == ButtonEdge::kUp) {
                     if (state.isDown) {
                         releasedPressDuration =
                             std::chrono::duration<float>(
                                 now - state.lastDownTime).count();
                         completedRelease = true;
+                        if (ActionMenuUI::showDebugLogs &&
+                            buttonEvent->HeldDuration() <= 0.0f) {
+                            logger::info(
+                                "[Input] key {} released after {} ms (reported held 0)",
+                                id,
+                                static_cast<int>(releasedPressDuration * 1000.0f));
+                        }
                         for (auto& binding : _bindings) {
                             if (binding.activeHold) {
                                 bool mainReleased = (binding.combo.mainKey == id && (binding.combo.mainActionType == ActionState::kHold || binding.combo.mainActionType == ActionState::kPress));
@@ -1198,13 +1480,28 @@ namespace PluginLogic {
                 }
 
                 if (completedRelease) {
+                    // O reconhecedor vê a soltura antes de HandleTapRelease,
+                    // para que uma resolução de Tap imediata já encontre o
+                    // cursor atualizado (T035).
+                    RunSequenceEvent(id, KeyEdge::kUp, isGamepadDevice, now);
                     HandleTapRelease(
                         id,
-                        buttonEvent->GetDevice() ==
-                            RE::INPUT_DEVICE::kGamepad,
+                        isGamepadDevice,
                         releasedPressDuration,
                         now);
                 }
+                else if (edge == ButtonEdge::kHeld) {
+                    // Eventos de repetição: completam passos Hold.
+                    RunSequenceEvent(id, KeyEdge::kHeld, isGamepadDevice, now);
+                }
+
+                // Gatilhos Down/Up com contagem: avaliados antes do laço
+                // genérico, sem alterar os flags de KeyState (R4).
+                ProcessEdgeTriggers(
+                    id,
+                    edge == ButtonEdge::kDown && !wasDown,
+                    completedRelease,
+                    now);
 
                 // -------------------------------------------------------------------
                 // AVALIAÇÃO DINÂMICA DE TODAS AS AÇÕES REGISTADAS
@@ -1214,6 +1511,11 @@ namespace PluginLogic {
                     if (binding.combo.modifierActionType == ActionState::kGesture) continue;
                     if (binding.combo.mainActionType == ActionState::kTap ||
                         binding.combo.modifierActionType == ActionState::kTap) {
+                        continue;
+                    }
+                    // Down/Up são tratados em ProcessEdgeTriggers.
+                    if (binding.combo.mainActionType == ActionState::kDown ||
+                        binding.combo.mainActionType == ActionState::kUp) {
                         continue;
                     }
 
@@ -1250,6 +1552,33 @@ namespace PluginLogic {
 
                             consumed = true;
 
+                            const bool simpleBinding =
+                                binding.combo.modifierKey == 0 ||
+                                binding.combo.modifierActionType == ActionState::kIgnored;
+
+                            // Supressão no último passo (R9): a mesma entrada
+                            // acabou de completar uma sequência neste evento.
+                            if (simpleBinding && !_sequenceMatcher.Empty() &&
+                                _sequenceMatcher.WasCompletedThisEvent(
+                                    binding.combo.mainKey,
+                                    static_cast<int>(binding.combo.mainActionType),
+                                    binding.combo.isGamepad)) {
+                                if (ActionMenuUI::showDebugLogs) {
+                                    logger::info("[Sequence] '{}' suppressed: a sequence completed on this input.", binding.name);
+                                }
+                                continue;
+                            }
+
+                            const bool needsRelease =
+                                binding.combo.mainActionType == ActionState::kHold ||
+                                binding.combo.mainActionType == ActionState::kPress;
+
+                            // Portão de prefixo (R9): adia enquanto uma sequência
+                            // que começou com esta entrada ainda pode completar.
+                            if (simpleBinding && TryParkSimpleBinding(binding, needsRelease)) {
+                                continue;
+                            }
+
                             ExecuteCallback(binding.name);
 
                             if (binding.combo.mainActionType == ActionState::kHold || binding.combo.modifierActionType == ActionState::kHold ||
@@ -1260,7 +1589,10 @@ namespace PluginLogic {
                     }
                 }
 
-                if (buttonEvent->IsUp()) state.usedAsModifier = false;
+                // Todo evento não pressionado limpa a marca: cobre o IsUp()
+                // antigo (valor 0, tempo > 0, mesmo com a tecla já solta) e a
+                // soltura de um único frame (tempo 0).
+                if (edge == ButtonEdge::kUp || edge == ButtonEdge::kNone) state.usedAsModifier = false;
             }
         }
 
@@ -1291,15 +1623,20 @@ namespace PluginLogic {
 
     void KeyManager::ClearStates() {
         //logger::info("[KeyManager] Limpando todos os estados de teclas.");
+        ResetTransientTriggers();
         CancelPendingTaps();
         _keyStates.clear();
     }
 
     void KeyManager::ClearBindings() {
         //logger::info("[KeyManager] Limpando todos os bindings e estados registrados.");
+        ResetTransientTriggers();
         CancelPendingTaps();
         _tapPlans.clear();
         _bindings.clear();
+        _sequenceBindings.clear();
+        _sequenceMatcher.SetSequences({}, {}, {});
+        PublishSequenceDeadline();
         _keyStates.clear();
     }
 
@@ -1310,6 +1647,7 @@ namespace PluginLogic {
             return aHasMod > bHasMod; // true (1) vem antes de false (0)
             });
         RebuildTapPlans();
+        ApplySequences();
         //logger::info("[KeyManager] Bindings ordenados: Combos tem prioridade sobre Teclas Isoladas.");
     }
 
@@ -1593,6 +1931,10 @@ namespace PluginLogic {
             inputManager->AddEventSink(this);
             logger::info("[KeyManager] Input sink registrado com sucesso nativamente.");
         }
+        if (auto ui = RE::UI::GetSingleton()) {
+            ui->AddEventSink<RE::MenuOpenCloseEvent>(this);
+            logger::info("[KeyManager] Menu open/close sink registrado.");
+        }
     }
 
     RE::BSEventNotifyControl KeyManager::ProcessEvent(RE::InputEvent* const* a_event, RE::BSTEventSource<RE::InputEvent*>* a_source) {
@@ -1614,7 +1956,108 @@ namespace PluginLogic {
         return RE::BSEventNotifyControl::kContinue;
     }
 
+    void KeyManager::ResetTransientTriggers() {
+        // Down/Up: um Down que já disparou recebe a liberação antes de o
+        // estado ser limpo; contagens em andamento são descartadas.
+        for (auto& binding : _bindings) {
+            if (binding.edgeFired) {
+                binding.edgeFired = false;
+                ExecuteReleaseCallback(binding.name);
+            }
+            binding.edgeCounter.Reset();
+        }
+
+        // Sequências: cursores e disparos estacionados são descartados sem
+        // disparar; sequências já disparadas (Hold/Press) recebem a liberação.
+        if (!_sequenceMatcher.Empty()) {
+            HandleSequenceOutcomes(_sequenceMatcher.Reset());
+            PublishSequenceDeadline();
+        }
+    }
+
+    void KeyManager::ProcessEdgeTriggers(
+        uint32_t id,
+        bool isDownEdge,
+        bool isUpEdge,
+        TimePoint now) {
+
+        if (!isDownEdge && !isUpEdge) {
+            return;
+        }
+
+        auto registerEdge = [&](KeyBinding& binding) {
+            const auto& combo = binding.combo;
+            const bool modifierOk = IsConditionMet(
+                combo.modifierKey,
+                combo.modifierActionType,
+                1,
+                now,
+                combo.tapWindow,
+                combo.holdDuration,
+                true);
+            if (!modifierOk) {
+                binding.edgeCounter.Reset();
+                return false;
+            }
+            return binding.edgeCounter.Register(
+                now,
+                combo.mainTapCount,
+                combo.tapWindow);
+        };
+
+        if (isUpEdge) {
+            // Up: dispara na N-ésima soltura, sem liberação (R2).
+            for (auto& binding : _bindings) {
+                if (binding.combo.mainKey == id &&
+                    binding.combo.mainActionType == ActionState::kUp &&
+                    registerEdge(binding)) {
+                    ExecuteCallback(binding.name);
+                }
+            }
+            // Down disparado libera na soltura da tecla, como Press.
+            for (auto& binding : _bindings) {
+                if (binding.edgeFired && binding.combo.mainKey == id) {
+                    binding.edgeFired = false;
+                    ExecuteReleaseCallback(binding.name);
+                }
+            }
+        }
+
+        if (isDownEdge) {
+            for (auto& binding : _bindings) {
+                if (binding.combo.mainKey == id &&
+                    binding.combo.mainActionType == ActionState::kDown &&
+                    registerEdge(binding)) {
+                    ExecuteCallback(binding.name);
+                    binding.edgeFired = true;
+                }
+            }
+        }
+    }
+
+    RE::BSEventNotifyControl KeyManager::ProcessEvent(
+        const RE::MenuOpenCloseEvent* a_event,
+        RE::BSTEventSource<RE::MenuOpenCloseEvent>*) {
+
+        if (!a_event || !a_event->opening) {
+            return RE::BSEventNotifyControl::kContinue;
+        }
+        auto* ui = RE::UI::GetSingleton();
+        if (!ui) {
+            return RE::BSEventNotifyControl::kContinue;
+        }
+        // Usa a flag do próprio menu que abriu: o contador de pausa da UI pode
+        // ainda não ter sido atualizado quando o evento de abertura chega (R13).
+        const auto menu = ui->GetMenu(a_event->menuName.c_str());
+        const bool pausesGame = menu ? menu->PausesGame() : ui->GameIsPaused();
+        if (pausesGame) {
+            ResetTransientTriggers();
+        }
+        return RE::BSEventNotifyControl::kContinue;
+    }
+
     void KeyManager::ResetAllInputs() {
+        ResetTransientTriggers();
         CancelPendingTaps();
 
         // 1. Dispara o Release Callback para todas as ações que ficaram ativas (Hold/Press)

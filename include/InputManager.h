@@ -5,7 +5,7 @@ namespace InputManagerAPI {
 
     constexpr uint32_t kMessage_UpdateListener = 8080;
     // Apenas declaramos a classe e funções aqui (a lógica vai para o .cpp)
-    class InputManagerAPI_Impl : public IInputManagerV2 {
+    class InputManagerAPI_Impl : public IInputManagerV3 {
     public:
         static InputManagerAPI_Impl* GetSingleton();
 
@@ -25,6 +25,10 @@ namespace InputManagerAPI {
             const ActionInfo& newMapping) override;
         MotionInfo GetMotionInfo(int motionID) override;
         bool UpdateMotionMapping(int motionID, const MotionInfo& newMapping) override;
+        bool GetActionInfoV3(int actionID, ActionInfoV3& out) override;
+        ActionUpdateResultV2 UpdateActionMappingV3(
+            int actionID,
+            const ActionInfoV3& newMapping) override;
     };
 
     // Este não precisa do Settings.h, então pode ficar aqui.

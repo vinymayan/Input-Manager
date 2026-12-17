@@ -21,6 +21,9 @@ extern "C" __declspec(dllexport) void* GetInputManagerAPIEx(
     if (requestedVersion == InputManagerAPI::kAPIVersion2) {
         return static_cast<InputManagerAPI::IInputManagerV2*>(api);
     }
+    if (requestedVersion == InputManagerAPI::kAPIVersion3) {
+        return static_cast<InputManagerAPI::IInputManagerV3*>(api);
+    }
     return nullptr;
 }
 
@@ -31,12 +34,161 @@ namespace InputManagerAPI {
         return &singleton;
     }
 
+    namespace {
+
+        bool IsValidActionID(int actionID) {
+            return actionID >= 0 &&
+                actionID < static_cast<int>(ActionMenuUI::actionList.size());
+        }
+
+        // Valores crus da ação (5/6 visíveis; sem projeção).
+        ActionInfo BuildRawActionInfo(int actionID);
+
+        // Projeção legada do estado principal (R14): Down → Press, Up → Tap.
+        int ProjectMainAction(int state) {
+            if (state == 5) return 4;
+            if (state == 6) return 1;
+            return state;
+        }
+
+        struct DeviceProjection {
+            uint32_t mainKey = 0;
+            int mainAction = 0;
+            int mainTapCount = 1;
+        };
+
+        // Dispositivo em modo sequência: V1/V2 enxergam o último passo (R14).
+        bool GetSequenceProjection(
+            const ActionMenuUI::ActionEntry& entry,
+            bool gamepad,
+            DeviceProjection& out) {
+
+            const auto& sequence = gamepad ? entry.gamepadSequence : entry.pcSequence;
+            if (!sequence.enabled || sequence.steps.empty()) {
+                return false;
+            }
+            const auto& last = sequence.steps.back();
+            out.mainKey = last.key;
+            out.mainAction = last.state;
+            out.mainTapCount = last.state == PluginLogic::kStepStateTap ? last.count : 1;
+            return true;
+        }
+
+        void ApplyLegacyProjection(
+            const ActionMenuUI::ActionEntry& entry,
+            bool gamepad,
+            ActionInfo& info) {
+
+            uint32_t& mainKey = gamepad ? info.gamepadMainKey : info.pcMainKey;
+            int& mainAction = gamepad ? info.gamepadMainAction : info.pcMainAction;
+            int& mainTapCount = gamepad ? info.gamepadMainTapCount : info.pcMainTapCount;
+            uint32_t& modKey = gamepad ? info.gamepadModifierKey : info.pcModifierKey;
+            int& modAction = gamepad ? info.gamepadModAction : info.pcModAction;
+            int& modTapCount = gamepad ? info.gamepadModTapCount : info.pcModTapCount;
+
+            DeviceProjection projection;
+            if (GetSequenceProjection(entry, gamepad, projection)) {
+                mainKey = projection.mainKey;
+                mainAction = projection.mainAction;
+                mainTapCount = projection.mainTapCount;
+                modKey = 0;
+                modAction = 0;
+                modTapCount = 1;
+                return;
+            }
+            mainAction = ProjectMainAction(mainAction);
+        }
+
+        // Estado efetivo do dispositivo numa escrita V1/V2 (R14, U2):
+        // preservação campo a campo de Down/Up quando o mod antigo devolve a
+        // projeção; qualquer outro valor é uma remapeação explícita.
+        int ResolveLegacyMainAction(
+            const ActionMenuUI::ActionEntry& current,
+            const ActionInfo& incoming,
+            bool gamepad) {
+
+            const int stored = gamepad ? current.gamepadMainAction : current.pcMainAction;
+            const int received = gamepad ? incoming.gamepadMainAction : incoming.pcMainAction;
+            const int receivedMod = gamepad ? incoming.gamepadModAction : incoming.pcModAction;
+            const int receivedCount = gamepad ? incoming.gamepadMainTapCount : incoming.pcMainTapCount;
+
+            if (ActionMenuUI::IsTriggerState(stored) &&
+                received == ProjectMainAction(stored) &&
+                (receivedMod == 0 || receivedMod == 2 || receivedMod == 4) &&
+                receivedCount >= 1 && receivedCount <= 10) {
+                return stored;
+            }
+            return received;
+        }
+
+        // Verdadeiro quando tecla, estado, contagem e modificador recebidos do
+        // dispositivo são TODOS iguais à projeção da sequência guardada.
+        bool IsLegacySequenceProjection(
+            const ActionMenuUI::ActionEntry& current,
+            const ActionInfo& incoming,
+            bool gamepad) {
+
+            DeviceProjection projection;
+            if (!GetSequenceProjection(current, gamepad, projection)) {
+                return false;
+            }
+            const uint32_t mainKey = gamepad ? incoming.gamepadMainKey : incoming.pcMainKey;
+            const int mainAction = gamepad ? incoming.gamepadMainAction : incoming.pcMainAction;
+            const int mainTapCount = gamepad ? incoming.gamepadMainTapCount : incoming.pcMainTapCount;
+            const uint32_t modKey = gamepad ? incoming.gamepadModifierKey : incoming.pcModifierKey;
+            const int modAction = gamepad ? incoming.gamepadModAction : incoming.pcModAction;
+            const int modTapCount = gamepad ? incoming.gamepadModTapCount : incoming.pcModTapCount;
+            return mainKey == projection.mainKey &&
+                mainAction == projection.mainAction &&
+                mainTapCount == projection.mainTapCount &&
+                modKey == 0 &&
+                modAction == 0 &&
+                modTapCount == 1;
+        }
+
+        // Copia para `info` os campos de combo guardados do dispositivo
+        // (preservação de um dispositivo em modo sequência).
+        void CopyStoredDeviceFields(
+            const ActionMenuUI::ActionEntry& entry,
+            bool gamepad,
+            ActionInfo& info) {
+
+            if (gamepad) {
+                info.gamepadMainKey = entry.gamepadMainKey;
+                info.gamepadMainAction = entry.gamepadMainAction;
+                info.gamepadMainTapCount = entry.gamepadMainTapCount;
+                info.gamepadModifierKey = entry.gamepadModAction == 3 ? entry.gestureIndex : entry.gamepadModifierKey;
+                info.gamepadModAction = entry.gamepadModAction;
+                info.gamepadModTapCount = entry.gamepadModTapCount;
+            }
+            else {
+                info.pcMainKey = entry.pcMainKey;
+                info.pcMainAction = entry.pcMainAction;
+                info.pcMainTapCount = entry.pcMainTapCount;
+                info.pcModifierKey = entry.pcModAction == 3 ? entry.gestureIndex : entry.pcModifierKey;
+                info.pcModAction = entry.pcModAction;
+                info.pcModTapCount = entry.pcModTapCount;
+            }
+        }
+    }
+
     ActionInfo InputManagerAPI_Impl::GetActionInfo(int actionID) {
+        ActionInfo info = BuildRawActionInfo(actionID);
+        if (info.isValid) {
+            const auto& entry = ActionMenuUI::actionList[actionID];
+            ApplyLegacyProjection(entry, false, info);
+            ApplyLegacyProjection(entry, true, info);
+        }
+        return info;
+    }
+
+    namespace {
+    ActionInfo BuildRawActionInfo(int actionID) {
         ActionInfo info{};
         info.id = actionID;
         info.isValid = false;
 
-        if (actionID >= 0 && actionID < ActionMenuUI::actionList.size()) {
+        if (IsValidActionID(actionID)) {
             auto& entry = ActionMenuUI::actionList[actionID];
             info.name = entry.name;
 
@@ -70,8 +222,6 @@ namespace InputManagerAPI {
         return info;
     }
 
-    namespace {
-
         template <class... Args>
         ActionUpdateResultV2 MakeActionUpdateResult(
             ActionUpdateCode code,
@@ -92,6 +242,11 @@ namespace InputManagerAPI {
                 args...);
             result.message[sizeof(result.message) - 1] = '\0';
             return result;
+        }
+
+        // Estados em que a contagem diferencia mapeamentos: Tap, Down, Up.
+        bool UsesCount(int state) {
+            return state == 1 || state == 5 || state == 6;
         }
 
         bool CheckActionComboConflict(
@@ -166,24 +321,51 @@ namespace InputManagerAPI {
 
             const bool matchDirect =
                 aKey1State == bKey1State &&
-                (aKey1State != 1 || aKey1Tap == bKey1Tap) &&
+                (!UsesCount(aKey1State) || aKey1Tap == bKey1Tap) &&
                 aKey2State == bKey2State &&
-                (aKey2State != 1 || aKey2Tap == bKey2Tap);
+                (!UsesCount(aKey2State) || aKey2Tap == bKey2Tap);
             const bool matchCross =
                 aKey1State == bKey2State &&
-                (aKey1State != 1 || aKey1Tap == bKey2Tap) &&
+                (!UsesCount(aKey1State) || aKey1Tap == bKey2Tap) &&
                 aKey2State == bKey1State &&
-                (aKey2State != 1 || aKey2Tap == bKey1Tap);
+                (!UsesCount(aKey2State) || aKey2Tap == bKey1Tap);
             return matchDirect || matchCross;
         }
 
-        ActionUpdateResultV2 ValidateActionUpdate(
+        // Ação (≠ ignoreActionID) cuja sequência ativa deste dispositivo tem
+        // os mesmos passos (tecla, estado, contagem). -1 se nenhuma (FR-018).
+        int FindSequenceConflict(
+            const PluginLogic::SequenceConfig& sequence,
+            bool isGamepad,
+            int ignoreActionID) {
+
+            for (std::size_t i = 0; i < ActionMenuUI::actionList.size(); ++i) {
+                if (static_cast<int>(i) == ignoreActionID) {
+                    continue;
+                }
+                const auto& other = isGamepad ?
+                    ActionMenuUI::actionList[i].gamepadSequence :
+                    ActionMenuUI::actionList[i].pcSequence;
+                if (other.enabled && other.steps == sequence.steps) {
+                    return static_cast<int>(i);
+                }
+            }
+            return -1;
+        }
+
+        // Sequência que ficará ativa em cada dispositivo depois da escrita.
+        // Um dispositivo em modo sequência não tem combo ativo (F2).
+        struct SequenceModes {
+            const PluginLogic::SequenceConfig* pc = nullptr;
+            const PluginLogic::SequenceConfig* pad = nullptr;
+        };
+
+        // Etapas comuns 2–3: ID e regras de gesto.
+        ActionUpdateResultV2 ValidateActionBasics(
             int actionID,
             const ActionInfo& newMapping) {
 
-            if (actionID < 0 ||
-                actionID >= static_cast<int>(
-                    ActionMenuUI::actionList.size())) {
+            if (!IsValidActionID(actionID)) {
                 return MakeActionUpdateResult(
                     ActionUpdateCode::kInvalidActionID,
                     actionID,
@@ -209,6 +391,19 @@ namespace InputManagerAPI {
                     -1,
                     "Gamepad Gesture requires the Main state to be Hold or Press.");
             }
+            return MakeActionUpdateResult(
+                ActionUpdateCode::kSuccess,
+                actionID,
+                -1,
+                "Action %d updated successfully.",
+                actionID);
+        }
+
+        // Etapas comuns 6–7: nome e conflitos.
+        ActionUpdateResultV2 ValidateActionNameAndConflicts(
+            int actionID,
+            const ActionInfo& newMapping,
+            const SequenceModes& modes) {
 
             const int newPcGestIndex =
                 newMapping.pcModAction == 3 ?
@@ -249,6 +444,33 @@ namespace InputManagerAPI {
 
             const auto& current =
                 ActionMenuUI::actionList[actionID];
+
+            // Sequências (FR-018): passos iguais aos de outra ação ativa.
+            if (modes.pc) {
+                const int conflict = FindSequenceConflict(*modes.pc, false, actionID);
+                if (conflict >= 0) {
+                    return MakeActionUpdateResult(
+                        ActionUpdateCode::kPCMappingConflict,
+                        actionID,
+                        conflict,
+                        "The PC sequence is already used by action %d ('%s').",
+                        conflict,
+                        ActionMenuUI::actionList[conflict].name);
+                }
+            }
+            if (modes.pad) {
+                const int conflict = FindSequenceConflict(*modes.pad, true, actionID);
+                if (conflict >= 0) {
+                    return MakeActionUpdateResult(
+                        ActionUpdateCode::kGamepadMappingConflict,
+                        actionID,
+                        conflict,
+                        "The Gamepad sequence is already used by action %d ('%s').",
+                        conflict,
+                        ActionMenuUI::actionList[conflict].name);
+                }
+            }
+
             for (std::size_t i = 0;
                  i < ActionMenuUI::actionList.size();
                  ++i) {
@@ -257,7 +479,9 @@ namespace InputManagerAPI {
                 }
                 const auto& existing =
                     ActionMenuUI::actionList[i];
-                if (CheckActionComboConflict(
+                // Combos de dispositivos em modo sequência estão inativos (F2).
+                if (!modes.pc && !existing.pcSequence.enabled &&
+                    CheckActionComboConflict(
                         static_cast<int>(newMapping.pcMainKey),
                         newMapping.pcMainAction,
                         newMapping.pcMainTapCount,
@@ -282,7 +506,8 @@ namespace InputManagerAPI {
                         static_cast<int>(i),
                         existing.name);
                 }
-                if (CheckActionComboConflict(
+                if (!modes.pad && !existing.gamepadSequence.enabled &&
+                    CheckActionComboConflict(
                         static_cast<int>(newMapping.gamepadMainKey),
                         newMapping.gamepadMainAction,
                         newMapping.gamepadMainTapCount,
@@ -316,10 +541,217 @@ namespace InputManagerAPI {
                 "Action %d updated successfully.",
                 actionID);
         }
+
+        // Validação comum de V1/V2/V3. A recusa de 5/6 vive só na entrada
+        // V1/V2 (T021), nunca aqui.
+        ActionUpdateResultV2 ValidateActionUpdate(
+            int actionID,
+            const ActionInfo& newMapping,
+            const SequenceModes& modes) {
+
+            auto result = ValidateActionBasics(actionID, newMapping);
+            if (!result.success) {
+                return result;
+            }
+            return ValidateActionNameAndConflicts(actionID, newMapping, modes);
+        }
+
+        // Grava em `entry` os campos de mapeamento (combo, gesto, tempos, nome).
+        void ApplyMappingToEntry(
+            ActionMenuUI::ActionEntry& entry,
+            const ActionInfo& mapping) {
+
+            const int newPcGestIndex =
+                mapping.pcModAction == 3 ?
+                static_cast<int>(mapping.pcModifierKey) : -1;
+            const int newPcModKey =
+                mapping.pcModAction == 3 ?
+                0 : static_cast<int>(mapping.pcModifierKey);
+            const int newPadGestIndex =
+                mapping.gamepadModAction == 3 ?
+                static_cast<int>(mapping.gamepadModifierKey) : -1;
+            const int newPadModKey =
+                mapping.gamepadModAction == 3 ?
+                0 : static_cast<int>(mapping.gamepadModifierKey);
+            const int finalGestureIndex =
+                newPcGestIndex != -1 ?
+                newPcGestIndex : newPadGestIndex;
+
+            if (mapping.name && mapping.name[0] != '\0') {
+                strncpy_s(
+                    entry.name,
+                    mapping.name,
+                    sizeof(entry.name) - 1);
+                entry.name[sizeof(entry.name) - 1] = '\0';
+            }
+
+            entry.pcMainKey = mapping.pcMainKey;
+            entry.pcMainAction = mapping.pcMainAction;
+            entry.pcMainTapCount = mapping.pcMainTapCount;
+            entry.pcModifierKey = newPcModKey;
+            entry.pcModAction = mapping.pcModAction;
+            entry.pcModTapCount = mapping.pcModTapCount;
+
+            entry.gamepadMainKey = mapping.gamepadMainKey;
+            entry.gamepadMainAction = mapping.gamepadMainAction;
+            entry.gamepadMainTapCount = mapping.gamepadMainTapCount;
+            entry.gamepadModifierKey = newPadModKey;
+            entry.gamepadModAction = mapping.gamepadModAction;
+            entry.gamepadModTapCount = mapping.gamepadModTapCount;
+
+            entry.gestureIndex = finalGestureIndex;
+            entry.gamepadGestureStick = mapping.gamepadGestureStick;
+            entry.useCustomTimings = mapping.useCustomTimings;
+            entry.holdDuration = mapping.holdDuration;
+            entry.tapWindow = mapping.tapWindow;
+        }
+
+        ActionUpdateResultV2 PersistActionUpdate(
+            int actionID,
+            const ActionMenuUI::ActionEntry& previousEntry,
+            const ActionUpdateResultV2& success) {
+
+            if (!ActionMenuUI::SaveActionsToJson()) {
+                ActionMenuUI::actionList[actionID] = previousEntry;
+                ActionMenuUI::SyncActionsWithEngine();
+                return MakeActionUpdateResult(
+                    ActionUpdateCode::kPersistenceFailure,
+                    actionID,
+                    -1,
+                    "Action %d could not be saved. The previous mapping was restored.",
+                    actionID);
+            }
+            return success;
+        }
+
+        void FillSequenceInfo(
+            const PluginLogic::SequenceConfig& config,
+            SequenceInfo& out) {
+
+            out = {};
+            out.enabled = config.enabled ? 1u : 0u;
+            out.stepCount = static_cast<uint32_t>(
+                std::min<std::size_t>(config.steps.size(), kMaxSequenceSteps));
+            out.stepGap = config.stepGap;
+            for (uint32_t i = 0; i < out.stepCount; ++i) {
+                out.steps[i].key = config.steps[i].key;
+                out.steps[i].state = config.steps[i].state;
+                out.steps[i].count = config.steps[i].count;
+            }
+        }
+
+        PluginLogic::SequenceConfig ToSequenceConfig(const SequenceInfo& info) {
+            PluginLogic::SequenceConfig config;
+            config.enabled = info.enabled != 0;
+            config.stepGap = info.stepGap;
+            const uint32_t count = std::min<uint32_t>(info.stepCount, kMaxSequenceSteps);
+            for (uint32_t i = 0; i < count; ++i) {
+                PluginLogic::SequenceStep step;
+                step.key = info.steps[i].key;
+                step.state = info.steps[i].state;
+                step.count = info.steps[i].count;
+                config.steps.push_back(step);
+            }
+            PluginLogic::NormalizeSequence(config);
+            return config;
+        }
+
+        // Etapa 4 da V3: regras de Down/Up por dispositivo.
+        ActionUpdateResultV2 ValidateTriggerDevice(
+            int actionID,
+            const char* device,
+            int mainAction,
+            int mainCount,
+            int modAction) {
+
+            if (ActionMenuUI::IsTriggerState(modAction)) {
+                return MakeActionUpdateResult(
+                    ActionUpdateCode::kInvalidTriggerModifier,
+                    actionID,
+                    -1,
+                    "%s: Down/Up can only be used as the main state.",
+                    device);
+            }
+            if (ActionMenuUI::IsTriggerState(mainAction)) {
+                if (modAction == 1 || modAction == 3) {
+                    return MakeActionUpdateResult(
+                        ActionUpdateCode::kInvalidTriggerModifier,
+                        actionID,
+                        -1,
+                        "%s: Down/Up accept only Ignore, Hold or Press as modifier.",
+                        device);
+                }
+                if (mainCount < 1 || mainCount > 10) {
+                    return MakeActionUpdateResult(
+                        ActionUpdateCode::kInvalidTriggerCount,
+                        actionID,
+                        -1,
+                        "%s: Down/Up count must be 1 to 10.",
+                        device);
+                }
+            }
+            return MakeActionUpdateResult(
+                ActionUpdateCode::kSuccess,
+                actionID,
+                -1,
+                "Action %d updated successfully.",
+                actionID);
+        }
+
+        // Etapa 5 da V3: sequência ativa precisa ser válida.
+        ActionUpdateResultV2 ValidateSequenceDevice(
+            int actionID,
+            const char* device,
+            const SequenceInfo& info,
+            const PluginLogic::SequenceConfig& config,
+            bool isGamepad) {
+
+            if (info.stepCount > static_cast<uint32_t>(kMaxSequenceSteps)) {
+                return MakeActionUpdateResult(
+                    ActionUpdateCode::kInvalidSequence,
+                    actionID,
+                    -1,
+                    "%s sequence: at most %d steps.",
+                    device,
+                    kMaxSequenceSteps);
+            }
+            if (config.enabled) {
+                const auto validation = PluginLogic::ValidateSequence(config, isGamepad);
+                if (!validation.Ok()) {
+                    if (validation.stepIndex >= 0) {
+                        // A mensagem vem como "Step N: motivo".
+                        const auto separator = validation.message.find(": ");
+                        const std::string reason = separator == std::string::npos ?
+                            validation.message : validation.message.substr(separator + 2);
+                        return MakeActionUpdateResult(
+                            ActionUpdateCode::kInvalidSequence,
+                            actionID,
+                            -1,
+                            "%s sequence step %d: %s",
+                            device,
+                            validation.stepIndex + 1,
+                            reason.c_str());
+                    }
+                    return MakeActionUpdateResult(
+                        ActionUpdateCode::kInvalidSequence,
+                        actionID,
+                        -1,
+                        "%s sequence: %s",
+                        device,
+                        validation.message.c_str());
+                }
+            }
+            return MakeActionUpdateResult(
+                ActionUpdateCode::kSuccess,
+                actionID,
+                -1,
+                "Action %d updated successfully.",
+                actionID);
+        }
     }
 
     uint32_t InputManagerAPI_Impl::GetAPIVersion() const {
-        return kAPIVersion2;
+        return kAPIVersion3;
     }
 
     bool InputManagerAPI_Impl::UpdateActionMapping(
@@ -333,69 +765,146 @@ namespace InputManagerAPI {
         int actionID,
         const ActionInfo& newMapping) {
 
-        auto result = ValidateActionUpdate(actionID, newMapping);
+        // Recusa (C1): V1/V2 nunca gravam 5/6, nem se a ação já estiver em
+        // Down/Up. Fica fora de ValidateActionUpdate, que a V3 reaproveita.
+        if (ActionMenuUI::IsTriggerState(newMapping.pcMainAction) ||
+            ActionMenuUI::IsTriggerState(newMapping.gamepadMainAction)) {
+            return MakeActionUpdateResult(
+                ActionUpdateCode::kInvalidMapping,
+                actionID,
+                -1,
+                "Down/Up states require API V3.");
+        }
+        if (!IsValidActionID(actionID)) {
+            return ValidateActionUpdate(actionID, newMapping, {});
+        }
+
+        const auto& current = ActionMenuUI::actionList[actionID];
+
+        // Mapeamento efetivo (R14): preservação de sequência (projeção
+        // idêntica) e de Down/Up campo a campo.
+        ActionInfo effective = newMapping;
+        const bool keepPcSequence = IsLegacySequenceProjection(current, newMapping, false);
+        const bool keepPadSequence = IsLegacySequenceProjection(current, newMapping, true);
+        if (keepPcSequence) {
+            CopyStoredDeviceFields(current, false, effective);
+        }
+        else {
+            effective.pcMainAction = ResolveLegacyMainAction(current, newMapping, false);
+        }
+        if (keepPadSequence) {
+            CopyStoredDeviceFields(current, true, effective);
+        }
+        else {
+            effective.gamepadMainAction = ResolveLegacyMainAction(current, newMapping, true);
+        }
+
+        SequenceModes modes;
+        if (keepPcSequence) modes.pc = &current.pcSequence;
+        if (keepPadSequence) modes.pad = &current.gamepadSequence;
+
+        auto result = ValidateActionUpdate(actionID, effective, modes);
         if (!result.success) {
             return result;
         }
 
-        const int newPcGestIndex =
-            newMapping.pcModAction == 3 ?
-            static_cast<int>(newMapping.pcModifierKey) : -1;
-        const int newPcModKey =
-            newMapping.pcModAction == 3 ?
-            0 : static_cast<int>(newMapping.pcModifierKey);
-        const int newPadGestIndex =
-            newMapping.gamepadModAction == 3 ?
-            static_cast<int>(newMapping.gamepadModifierKey) : -1;
-        const int newPadModKey =
-            newMapping.gamepadModAction == 3 ?
-            0 : static_cast<int>(newMapping.gamepadModifierKey);
-        const int finalGestureIndex =
-            newPcGestIndex != -1 ?
-            newPcGestIndex : newPadGestIndex;
-
         auto& entry = ActionMenuUI::actionList[actionID];
         const auto previousEntry = entry;
+        ApplyMappingToEntry(entry, effective);
+        // Remapeação explícita: o dispositivo sai do modo sequência, mas os
+        // passos ficam guardados.
+        if (!keepPcSequence) entry.pcSequence.enabled = false;
+        if (!keepPadSequence) entry.gamepadSequence.enabled = false;
 
-        if (newMapping.name && newMapping.name[0] != '\0') {
-            strncpy_s(
-                entry.name,
-                newMapping.name,
-                sizeof(entry.name) - 1);
-            entry.name[sizeof(entry.name) - 1] = '\0';
+        return PersistActionUpdate(actionID, previousEntry, result);
+    }
+
+    bool InputManagerAPI_Impl::GetActionInfoV3(int actionID, ActionInfoV3& out) {
+        if (out.structSize < sizeof(ActionInfoV3)) {
+            return false;
         }
+        const ActionInfo raw = BuildRawActionInfo(actionID);
+        if (!raw.isValid) {
+            return false;
+        }
+        const auto& entry = ActionMenuUI::actionList[actionID];
+        out.mapping = raw;
+        FillSequenceInfo(entry.pcSequence, out.pcSequence);
+        FillSequenceInfo(entry.gamepadSequence, out.gamepadSequence);
+        return true;
+    }
 
-        entry.pcMainKey = newMapping.pcMainKey;
-        entry.pcMainAction = newMapping.pcMainAction;
-        entry.pcMainTapCount = newMapping.pcMainTapCount;
-        entry.pcModifierKey = newPcModKey;
-        entry.pcModAction = newMapping.pcModAction;
-        entry.pcModTapCount = newMapping.pcModTapCount;
+    ActionUpdateResultV2 InputManagerAPI_Impl::UpdateActionMappingV3(
+        int actionID,
+        const ActionInfoV3& newMapping) {
 
-        entry.gamepadMainKey = newMapping.gamepadMainKey;
-        entry.gamepadMainAction = newMapping.gamepadMainAction;
-        entry.gamepadMainTapCount = newMapping.gamepadMainTapCount;
-        entry.gamepadModifierKey = newPadModKey;
-        entry.gamepadModAction = newMapping.gamepadModAction;
-        entry.gamepadModTapCount = newMapping.gamepadModTapCount;
-
-        entry.gestureIndex = finalGestureIndex;
-        entry.gamepadGestureStick = newMapping.gamepadGestureStick;
-        entry.useCustomTimings = newMapping.useCustomTimings;
-        entry.holdDuration = newMapping.holdDuration;
-        entry.tapWindow = newMapping.tapWindow;
-
-        if (!ActionMenuUI::SaveActionsToJson()) {
-            entry = previousEntry;
-            ActionMenuUI::SyncActionsWithEngine();
+        // 1. structSize
+        if (newMapping.structSize < sizeof(ActionInfoV3)) {
             return MakeActionUpdateResult(
-                ActionUpdateCode::kPersistenceFailure,
+                ActionUpdateCode::kInvalidStructSize,
                 actionID,
                 -1,
-                "Action %d could not be saved. The previous mapping was restored.",
-                actionID);
+                "Unknown ActionInfoV3 structSize %u.",
+                newMapping.structSize);
         }
-        return result;
+
+        const ActionInfo& mapping = newMapping.mapping;
+
+        // 2–3. ID e gesto
+        auto result = ValidateActionBasics(actionID, mapping);
+        if (!result.success) {
+            return result;
+        }
+
+        // 4. Down/Up e tempos
+        result = ValidateTriggerDevice(
+            actionID, "PC", mapping.pcMainAction, mapping.pcMainTapCount, mapping.pcModAction);
+        if (!result.success) {
+            return result;
+        }
+        result = ValidateTriggerDevice(
+            actionID, "Gamepad", mapping.gamepadMainAction, mapping.gamepadMainTapCount, mapping.gamepadModAction);
+        if (!result.success) {
+            return result;
+        }
+        if (mapping.useCustomTimings &&
+            (mapping.tapWindow < 0.01f || mapping.holdDuration < 0.01f)) {
+            return MakeActionUpdateResult(
+                ActionUpdateCode::kInvalidTimings,
+                actionID,
+                -1,
+                "Custom tap window and hold duration must be at least 0.01 s.");
+        }
+
+        // 5. Sequências
+        const auto pcSequence = ToSequenceConfig(newMapping.pcSequence);
+        const auto padSequence = ToSequenceConfig(newMapping.gamepadSequence);
+        result = ValidateSequenceDevice(actionID, "PC", newMapping.pcSequence, pcSequence, false);
+        if (!result.success) {
+            return result;
+        }
+        result = ValidateSequenceDevice(actionID, "Gamepad", newMapping.gamepadSequence, padSequence, true);
+        if (!result.success) {
+            return result;
+        }
+
+        // 6–7. Nome e conflitos (valores crus, sem projeção)
+        SequenceModes modes;
+        if (pcSequence.enabled) modes.pc = &pcSequence;
+        if (padSequence.enabled) modes.pad = &padSequence;
+        result = ValidateActionNameAndConflicts(actionID, mapping, modes);
+        if (!result.success) {
+            return result;
+        }
+
+        // 8. Aplicar e persistir (atômico)
+        auto& entry = ActionMenuUI::actionList[actionID];
+        const auto previousEntry = entry;
+        ApplyMappingToEntry(entry, mapping);
+        entry.pcSequence = pcSequence;
+        entry.gamepadSequence = padSequence;
+
+        return PersistActionUpdate(actionID, previousEntry, result);
     }
 
     MotionInfo InputManagerAPI_Impl::GetMotionInfo(int motionID) {
@@ -740,6 +1249,128 @@ namespace InputManagerAPI {
         return InputManagerAPI_Impl::GetSingleton()->UpdateActionMapping(actionID, info);
     }
 
+    // ====================================================================
+    // V3 (contracts/papyrus.md): estados crus e sequências
+    // ====================================================================
+
+    std::vector<int> GetActionKeyDataEx_Papyrus(RE::StaticFunctionTag*, int actionID) {
+        std::vector<int> data;
+        ActionInfoV3 info{};
+        if (!InputManagerAPI_Impl::GetSingleton()->GetActionInfoV3(actionID, info)) {
+            return data;
+        }
+        const auto& m = info.mapping;
+        data = {
+            static_cast<int>(m.pcMainKey), m.pcMainAction, m.pcMainTapCount,
+            static_cast<int>(m.pcModifierKey), m.pcModAction, m.pcModTapCount,
+            static_cast<int>(m.gamepadMainKey), m.gamepadMainAction, m.gamepadMainTapCount,
+            static_cast<int>(m.gamepadModifierKey), m.gamepadModAction, m.gamepadModTapCount,
+            m.gamepadGestureStick
+        };
+        return data;
+    }
+
+    bool UpdateActionMappingEx_Papyrus(RE::StaticFunctionTag*, int actionID,
+        int pcMainKey, int pcMainAction, int pcMainTap, int pcModifierKey, int pcModAction, int pcModTap,
+        int gamepadMainKey, int gamepadMainAction, int padMainTap, int gamepadModifierKey, int gamepadModAction, int padModTap,
+        int gamepadGestureStick, RE::BSFixedString newName)
+    {
+        ActionInfoV3 info{};
+        auto* api = InputManagerAPI_Impl::GetSingleton();
+        if (!api->GetActionInfoV3(actionID, info)) return false;
+
+        auto& m = info.mapping;
+        if (!newName.empty()) m.name = newName.c_str();
+        m.pcMainKey = static_cast<uint32_t>(pcMainKey);
+        m.pcMainAction = pcMainAction;
+        m.pcMainTapCount = pcMainTap;
+        m.pcModifierKey = static_cast<uint32_t>(pcModifierKey);
+        m.pcModAction = pcModAction;
+        m.pcModTapCount = pcModTap;
+        m.gamepadMainKey = static_cast<uint32_t>(gamepadMainKey);
+        m.gamepadMainAction = gamepadMainAction;
+        m.gamepadMainTapCount = padMainTap;
+        m.gamepadModifierKey = static_cast<uint32_t>(gamepadModifierKey);
+        m.gamepadModAction = gamepadModAction;
+        m.gamepadModTapCount = padModTap;
+        m.gamepadGestureStick = gamepadGestureStick;
+
+        const auto result = api->UpdateActionMappingV3(actionID, info);
+        if (!result.success) {
+            logger::warn("[InputManager API] UpdateActionMappingEx refused for action {}: {}", actionID, result.message);
+        }
+        return result.success != 0;
+    }
+
+    std::vector<int> GetActionSequence_Papyrus(RE::StaticFunctionTag*, int actionID, bool isGamepad) {
+        std::vector<int> data;
+        ActionInfoV3 info{};
+        if (!InputManagerAPI_Impl::GetSingleton()->GetActionInfoV3(actionID, info)) {
+            return data;
+        }
+        const auto& sequence = isGamepad ? info.gamepadSequence : info.pcSequence;
+        if (!sequence.enabled) {
+            return data;
+        }
+        for (uint32_t i = 0; i < sequence.stepCount; ++i) {
+            data.push_back(static_cast<int>(sequence.steps[i].key));
+            data.push_back(sequence.steps[i].state);
+            data.push_back(sequence.steps[i].count);
+        }
+        return data;
+    }
+
+    float GetActionSequenceStepGap_Papyrus(RE::StaticFunctionTag*, int actionID, bool isGamepad) {
+        ActionInfoV3 info{};
+        if (!InputManagerAPI_Impl::GetSingleton()->GetActionInfoV3(actionID, info)) {
+            return -1.0f;
+        }
+        return isGamepad ? info.gamepadSequence.stepGap : info.pcSequence.stepGap;
+    }
+
+    bool SetActionSequence_Papyrus(RE::StaticFunctionTag*, int actionID, bool isGamepad, std::vector<int> steps, float stepGap) {
+        const std::size_t minInts = static_cast<std::size_t>(kMinSequenceSteps) * 3;
+        const std::size_t maxInts = static_cast<std::size_t>(kMaxSequenceSteps) * 3;
+        if (steps.size() % 3 != 0 || steps.size() < minInts || steps.size() > maxInts) {
+            logger::warn("[InputManager API] SetActionSequence: steps must be key/state/count triples (6 to 24 Ints).");
+            return false;
+        }
+        ActionInfoV3 info{};
+        auto* api = InputManagerAPI_Impl::GetSingleton();
+        if (!api->GetActionInfoV3(actionID, info)) return false;
+
+        auto& sequence = isGamepad ? info.gamepadSequence : info.pcSequence;
+        sequence = {};
+        sequence.enabled = 1;
+        sequence.stepGap = stepGap;
+        sequence.stepCount = static_cast<uint32_t>(steps.size() / 3);
+        for (uint32_t i = 0; i < sequence.stepCount; ++i) {
+            sequence.steps[i].key = static_cast<uint32_t>(std::max(steps[i * 3], 0));
+            sequence.steps[i].state = steps[i * 3 + 1];
+            sequence.steps[i].count = steps[i * 3 + 2];
+        }
+
+        const auto result = api->UpdateActionMappingV3(actionID, info);
+        if (!result.success) {
+            logger::warn("[InputManager API] SetActionSequence refused for action {}: {}", actionID, result.message);
+        }
+        return result.success != 0;
+    }
+
+    bool ClearActionSequence_Papyrus(RE::StaticFunctionTag*, int actionID, bool isGamepad) {
+        ActionInfoV3 info{};
+        auto* api = InputManagerAPI_Impl::GetSingleton();
+        if (!api->GetActionInfoV3(actionID, info)) return false;
+
+        auto& sequence = isGamepad ? info.gamepadSequence : info.pcSequence;
+        sequence.enabled = 0;
+        const auto result = api->UpdateActionMappingV3(actionID, info);
+        if (!result.success) {
+            logger::warn("[InputManager API] ClearActionSequence refused for action {}: {}", actionID, result.message);
+        }
+        return result.success != 0;
+    }
+
     bool RegisterPapyrusFunctions(RE::BSScript::IVirtualMachine* vm) {
         // Funções Unificadas
         vm->RegisterFunction("GetInputCount", "InputManager", GetInputCount_Papyrus);
@@ -754,6 +1385,14 @@ namespace InputManagerAPI {
         vm->RegisterFunction("UpdateActionMapping", "InputManager", UpdateActionMapping_Papyrus);
         vm->RegisterFunction("GetActionTimings", "InputManager", GetActionTimings_Papyrus);
         vm->RegisterFunction("UpdateActionTimings", "InputManager", UpdateActionTimings_Papyrus);
+
+        // V3: Down/Up e sequências
+        vm->RegisterFunction("GetActionKeyDataEx", "InputManager", GetActionKeyDataEx_Papyrus);
+        vm->RegisterFunction("UpdateActionMappingEx", "InputManager", UpdateActionMappingEx_Papyrus);
+        vm->RegisterFunction("GetActionSequence", "InputManager", GetActionSequence_Papyrus);
+        vm->RegisterFunction("GetActionSequenceStepGap", "InputManager", GetActionSequenceStepGap_Papyrus);
+        vm->RegisterFunction("SetActionSequence", "InputManager", SetActionSequence_Papyrus);
+        vm->RegisterFunction("ClearActionSequence", "InputManager", ClearActionSequence_Papyrus);
 
         // Funções Específicas Motion
         vm->RegisterFunction("GetMotionSequence", "InputManager", GetMotionSequence_Papyrus);
@@ -827,7 +1466,22 @@ void OnMessage(SKSE::MessagingInterface::Message* message) {
             "[InputManager API] V2 interface provided to mod: {}",
             message->sender);
     }
+    else if (message->type == InputManagerAPI::kMessage_RequestAPIV3) {
+        auto* api = static_cast<InputManagerAPI::IInputManagerV3*>(
+            InputManagerAPI::InputManagerAPI_Impl::GetSingleton());
+        SKSE::GetMessagingInterface()->Dispatch(
+            InputManagerAPI::kMessage_ProvideAPIV3,
+            api,
+            sizeof(api),
+            message->sender
+        );
+        logger::info(
+            "[InputManager API] V3 interface provided to mod: {}",
+            message->sender);
+    }
     else if (message->type == SKSE::MessagingInterface::kNewGame || message->type == SKSE::MessagingInterface::kPostLoadGame) {
+        // FR-025: entradas anteriores ao carregamento não disparam nada.
+        PluginLogic::KeyManager::GetSingleton()->ResetAllInputs();
     }
 }
 

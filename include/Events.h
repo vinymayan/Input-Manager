@@ -10,6 +10,8 @@
 #include <optional>
 #include <thread>
 #include "Manager.h"
+#include "InputLogic/EdgeCounter.h"
+#include "InputLogic/SequenceMatcher.h"
 
 namespace PluginLogic {
 
@@ -19,7 +21,9 @@ namespace PluginLogic {
         kTap,
         kHold,
         kGesture,
-        kPress
+        kPress,
+        kDown,          // 5: N-ésimo aperto dentro do intervalo (só tecla principal)
+        kUp             // 6: N-ésima soltura dentro do intervalo (só tecla principal)
     };
 
     struct ComboKey {
@@ -44,6 +48,16 @@ namespace PluginLogic {
         std::function<void()> callback;
         std::function<void()> releaseCallback;
         bool activeHold = false;
+
+        // Down/Up (estados 5/6): contador de bordas e "Down já disparou e
+        // aguarda a soltura". Só de runtime.
+        EdgeCounter edgeCounter;
+        bool edgeFired = false;
+
+        // Índices (em _sequenceBindings) das sequências cujo passo 0 coincide
+        // com este binding simples sem modificador (R9). Calculado em
+        // ApplySequences().
+        std::vector<int> prefixOfSequences;
     };
 
     struct KeyState {
@@ -70,7 +84,9 @@ namespace PluginLogic {
         std::chrono::steady_clock::time_point timestamp;
     };
 
-    class KeyManager : public RE::BSTEventSink<RE::InputEvent*> {
+    class KeyManager :
+        public RE::BSTEventSink<RE::InputEvent*>,
+        public RE::BSTEventSink<RE::MenuOpenCloseEvent> {
     public:
         static KeyManager* GetSingleton() {
             static KeyManager singleton;
@@ -79,10 +95,23 @@ namespace PluginLogic {
 
         void RegisterSink();
         void RegisterAction(const std::string& name, ComboKey combo, std::function<void()> callback, std::function<void()> releaseCallback = nullptr);
+        // Registra uma sequência (modo sequência de um dispositivo). As
+        // definições são aplicadas ao reconhecedor em SortBindings().
+        void RegisterSequence(const std::string& name, SequenceDef def, std::function<void()> callback, std::function<void()> releaseCallback = nullptr);
         bool ProcessCoreLogic(RE::InputEvent* a_event, bool singleEvent = false);
         bool ProcessInput(RE::InputEvent* a_event);
         RE::BSEventNotifyControl ProcessEvent(RE::InputEvent* const* a_event, RE::BSTEventSource<RE::InputEvent*>* a_source) override;
+        RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>* a_source) override;
 
+        // Ponto único de reset de estado transitório (FR-025, R13):
+        // - descarta tudo o que está PENDENTE (contagens Down/Up, cursores de
+        //   sequência, disparos estacionados) sem disparar nada;
+        // - envia a LIBERAÇÃO de todo gatilho que já disparou e ainda aguarda
+        //   a soltura (Down com edgeFired, sequência concluída com último
+        //   passo Hold/Press ativo).
+        // Precisa rodar antes de qualquer limpeza de bindings, para que os
+        // callbacks de liberação ainda existam.
+        void ResetTransientTriggers();
         void ResetAllInputs();
         void ClearStates();
         void ClearBindings();
@@ -189,6 +218,24 @@ namespace PluginLogic {
         void TapSchedulerLoop(std::stop_token stopToken);
         void CancelPendingTaps();
 
+        void ProcessEdgeTriggers(uint32_t id, bool isDownEdge, bool isUpEdge, TimePoint now);
+
+        struct SequenceBinding {
+            std::string name;
+            SequenceDef def;
+            std::function<void()> callback;
+            std::function<void()> releaseCallback;
+        };
+
+        void ApplySequences();
+        void RunSequenceEvent(uint32_t id, KeyEdge edge, bool isGamepad, TimePoint now);
+        void HandleSequenceOutcomes(const std::vector<SequenceOutcome>& outcomes);
+        void TickSequences();
+        void PublishSequenceDeadline();
+        // Portão de adiamento (R9) para um binding simples prestes a disparar.
+        // Devolve true se o disparo foi estacionado no reconhecedor.
+        bool TryParkSimpleBinding(const KeyBinding& binding, bool needsRelease);
+
         void ExecuteCallback(const std::string& name);
         void ExecuteReleaseCallback(const std::string& name);
         uint32_t GetDirectionVKey(bool u, bool d, bool l, bool r);
@@ -214,6 +261,13 @@ namespace PluginLogic {
         std::vector<KeyBinding> _bindings;
         std::vector<ModListener> _listeners;
         std::vector<ModListener> _motionListeners;
+
+        // Sequências: o reconhecedor só é usado na thread do jogo (R6). O
+        // scheduler apenas lê o próximo prazo publicado neste atômico (ticks de
+        // steady_clock; 0 = nenhum) e posta TickSequences na thread do jogo.
+        SequenceMatcher _sequenceMatcher;
+        std::vector<SequenceBinding> _sequenceBindings;
+        std::atomic<int64_t> _sequenceDeadlineTicks{ 0 };
 
         std::vector<TapPlan> _tapPlans;
         std::mutex _tapMutex;

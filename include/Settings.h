@@ -20,6 +20,7 @@
 
 #include "InputManager.h"
 #include "Manager.h"
+#include "InputLogic/SequenceTypes.h"
 
 namespace ActionMenuUI {
     namespace fs = std::filesystem;
@@ -275,8 +276,18 @@ namespace ActionMenuUI {
         float holdDuration = 0.3f;
         float tapWindow = 0.35f;
         int gestureIndex = -1;
+
+        // Modo sequência por dispositivo (R5). Com enabled = true, os campos
+        // de combo daquele dispositivo ficam guardados, mas inativos.
+        PluginLogic::SequenceConfig pcSequence;
+        PluginLogic::SequenceConfig gamepadSequence;
+
         uint64_t editorUID = 0;
     };
+
+    inline bool IsTriggerState(int state) {
+        return state == 5 || state == 6;
+    }
 
     inline std::vector<ActionEntry> actionList;
     inline std::vector<ActionEntry> savedActionList;
@@ -315,7 +326,9 @@ namespace ActionMenuUI {
             left.useCustomTimings == right.useCustomTimings &&
             left.holdDuration == right.holdDuration &&
             left.tapWindow == right.tapWindow &&
-            left.gestureIndex == right.gestureIndex;
+            left.gestureIndex == right.gestureIndex &&
+            left.pcSequence == right.pcSequence &&
+            left.gamepadSequence == right.gamepadSequence;
     }
 
     inline void CaptureSavedActionList() {
@@ -487,10 +500,61 @@ namespace ActionMenuUI {
         }
     }
 
+    inline const PluginLogic::SequenceConfig& GetSequence(
+        const ActionEntry& action,
+        bool gamepad) {
+        return gamepad ? action.gamepadSequence : action.pcSequence;
+    }
+
+    inline PluginLogic::SequenceConfig& GetSequence(
+        ActionEntry& action,
+        bool gamepad) {
+        return gamepad ? action.gamepadSequence : action.pcSequence;
+    }
+
+    // Regra do portão de adiamento (R9), igual à usada pelo motor em
+    // KeyManager::ApplySequences: binding simples sem modificador, mesma tecla
+    // e estado do passo 0; para Tap, contagem menor ou igual à do passo.
+    inline bool IsSequencePrefixSignature(
+        int mainKey,
+        int mainAction,
+        int mainTapCount,
+        int modifierKey,
+        int modifierAction,
+        const PluginLogic::SequenceStep& firstStep) {
+
+        if (mainKey == 0 || (modifierKey != 0 && modifierAction != 0)) {
+            return false;
+        }
+        if (static_cast<uint32_t>(mainKey) != firstStep.key ||
+            mainAction != firstStep.state) {
+            return false;
+        }
+        return mainAction != PluginLogic::kStepStateTap ||
+            std::max(mainTapCount, 1) <= firstStep.count;
+    }
+
+    // Supressão no último passo (R9): quando a sequência completa num passo
+    // (tecla K, estado S), bindings simples de K com o estado S não disparam.
+    inline bool IsSequenceSuppressedSignature(
+        int mainKey,
+        int mainAction,
+        const PluginLogic::SequenceStep& lastStep) {
+        return mainKey != 0 &&
+            static_cast<uint32_t>(mainKey) == lastStep.key &&
+            mainAction == lastStep.state;
+    }
+
     inline void RenderInputBehaviorNotices(
         const ActionEntry& action,
         std::size_t actionIndex,
         bool gamepad) {
+
+        // Em modo sequência os campos de combo estão inativos: nenhum aviso
+        // de combo se aplica a este dispositivo.
+        if (GetSequence(action, gamepad).enabled) {
+            return;
+        }
 
         const int mainAction = gamepad ?
             action.gamepadMainAction : action.pcMainAction;
@@ -568,6 +632,83 @@ namespace ActionMenuUI {
                     "This tap waits only while a higher tap count can still complete."));
         }
 
+        const int mainCount = gamepad ?
+            action.gamepadMainTapCount : action.pcMainTapCount;
+        if (mainAction == 5) {
+            snprintf(
+                buffer,
+                sizeof(buffer),
+                GetLoc(
+                    "action.behavior_down",
+                    "Down: fires on the press number %d within %.2fs, without waiting for release. Release follows the key."),
+                std::max(mainCount, 1),
+                tapWindow);
+            notices.emplace_back(false, buffer);
+        }
+        else if (mainAction == 6) {
+            snprintf(
+                buffer,
+                sizeof(buffer),
+                GetLoc(
+                    "action.behavior_up",
+                    "Up: fires on the release number %d within %.2fs. No release event."),
+                std::max(mainCount, 1),
+                tapWindow);
+            notices.emplace_back(false, buffer);
+        }
+
+        // Arbitragem com sequências de OUTRAS ações (R9, Princípio V).
+        const int mainKey = gamepad ?
+            action.gamepadMainKey : action.pcMainKey;
+        std::string waitNames;
+        std::string suppressNames;
+        for (std::size_t other = 0; other < actionList.size(); ++other) {
+            if (other == actionIndex) {
+                continue;
+            }
+            const auto& sequence = GetSequence(actionList[other], gamepad);
+            if (!sequence.enabled || sequence.steps.size() <
+                    static_cast<std::size_t>(PluginLogic::kMinSequenceSteps)) {
+                continue;
+            }
+            const std::string otherName = actionList[other].name;
+            if (IsSequencePrefixSignature(
+                    mainKey,
+                    mainAction,
+                    mainCount,
+                    modifierKey,
+                    modifierAction,
+                    sequence.steps.front())) {
+                waitNames += (waitNames.empty() ? "" : ", ") + otherName;
+            }
+            if (IsSequenceSuppressedSignature(
+                    mainKey,
+                    mainAction,
+                    sequence.steps.back())) {
+                suppressNames += (suppressNames.empty() ? "" : ", ") + otherName;
+            }
+        }
+        if (!waitNames.empty()) {
+            snprintf(
+                buffer,
+                sizeof(buffer),
+                GetLoc(
+                    "action.behavior_seq_wait",
+                    "This input waits while sequence '%s' can still complete."),
+                waitNames.c_str());
+            notices.emplace_back(true, buffer);
+        }
+        if (!suppressNames.empty()) {
+            snprintf(
+                buffer,
+                sizeof(buffer),
+                GetLoc(
+                    "action.behavior_seq_suppress",
+                    "Does not fire when sequence '%s' completes on this input."),
+                suppressNames.c_str());
+            notices.emplace_back(true, buffer);
+        }
+
         for (const auto& [warning, text] : notices) {
             ImGuiMCP::Spacing();
             if (warning) {
@@ -590,6 +731,8 @@ namespace ActionMenuUI {
         case 2: return GetLoc("state.hold", "Hold");
         case 3: return GetLoc("state.gesture", "Gesture");
         case 4: return GetLoc("state.press", "Press");
+        case 5: return GetLoc("state.down", "Down");
+        case 6: return GetLoc("state.up", "Up");
         }
         return GetLoc("common.unknown", "Unknown");
     }
@@ -705,7 +848,36 @@ namespace ActionMenuUI {
 
         for (size_t i = 0; i < actionList.size(); ++i) {
             const auto& entry = actionList[i];
-            if (entry.pcMainKey == 0 && entry.gamepadMainKey == 0) continue;
+            const bool pcSequenceActive = entry.pcSequence.enabled &&
+                PluginLogic::ValidateSequence(entry.pcSequence, false).Ok();
+            const bool padSequenceActive = entry.gamepadSequence.enabled &&
+                PluginLogic::ValidateSequence(entry.gamepadSequence, true).Ok();
+            if (entry.pcMainKey == 0 && entry.gamepadMainKey == 0 &&
+                !pcSequenceActive && !padSequenceActive) continue;
+
+            const float effectiveHold = entry.useCustomTimings ? entry.holdDuration : globalHoldDuration;
+            const float effectiveTap = entry.useCustomTimings ? entry.tapWindow : globalTapWindow;
+
+            // Down/Up aceitam só Ignore/Hold/Press como modificador (R3).
+            auto sanitizeModifier = [](int mainAction, int modAction) {
+                if (IsTriggerState(mainAction) && (modAction == 1 || modAction == 3 || IsTriggerState(modAction))) {
+                    return 0;
+                }
+                return modAction;
+            };
+
+            auto makeSequenceDef = [&](const PluginLogic::SequenceConfig& config, bool isGamepad) {
+                PluginLogic::SequenceDef def;
+                def.isGamepad = isGamepad;
+                def.steps = config.steps;
+                for (auto& step : def.steps) {
+                    if (step.state != PluginLogic::kStepStateTap) step.count = 1;
+                }
+                def.stepGap = config.stepGap > 0.0f ? config.stepGap : effectiveTap;
+                def.tapWindow = effectiveTap;
+                def.holdDuration = effectiveHold;
+                return def;
+            };
 
             auto createCallback = [](int id, const std::string& name, const std::string& source) {
                 return [id, name, source]() {
@@ -729,14 +901,22 @@ namespace ActionMenuUI {
                     };
                 };
 
-            if (entry.pcMainKey != 0 && entry.pcMainAction != 0) {
+            if (pcSequenceActive) {
+                keyManager->RegisterSequence(std::to_string(i) + "_PC_SEQ",
+                    makeSequenceDef(entry.pcSequence, false),
+                    createCallback(static_cast<int>(i), entry.name, "PC Sequence"),
+                    createReleaseCallback(static_cast<int>(i), entry.name, "PC Sequence"));
+            }
+            else if (entry.pcMainKey != 0 && entry.pcMainAction != 0) {
+                const int pcModAction = sanitizeModifier(entry.pcMainAction, entry.pcModAction);
                 PluginLogic::ComboKey pcCombo;
                 pcCombo.mainKey = entry.pcMainKey;
                 pcCombo.mainActionType = static_cast<PluginLogic::ActionState>(entry.pcMainAction);
-                pcCombo.mainTapCount = entry.pcMainTapCount;
-                pcCombo.modifierKey = entry.pcModifierKey;
-                pcCombo.modifierActionType = entry.pcModifierKey != 0 || entry.pcModAction == 3 ?
-                    static_cast<PluginLogic::ActionState>(entry.pcModAction) : PluginLogic::ActionState::kIgnored;
+                pcCombo.mainTapCount = IsTriggerState(entry.pcMainAction) ?
+                    std::clamp(entry.pcMainTapCount, 1, 10) : entry.pcMainTapCount;
+                pcCombo.modifierKey = pcModAction == 0 && IsTriggerState(entry.pcMainAction) ? 0 : entry.pcModifierKey;
+                pcCombo.modifierActionType = pcCombo.modifierKey != 0 || pcModAction == 3 ?
+                    static_cast<PluginLogic::ActionState>(pcModAction) : PluginLogic::ActionState::kIgnored;
                 pcCombo.modTapCount = entry.pcModTapCount;
                 pcCombo.tapBeforeHold =
                     entry.pcTapHoldOrder ==
@@ -753,14 +933,22 @@ namespace ActionMenuUI {
                     createReleaseCallback(static_cast<int>(i), entry.name, "PC"));
             }
 
-            if (entry.gamepadMainKey != 0 && entry.gamepadMainAction != 0) {
+            if (padSequenceActive) {
+                keyManager->RegisterSequence(std::to_string(i) + "_PAD_SEQ",
+                    makeSequenceDef(entry.gamepadSequence, true),
+                    createCallback(static_cast<int>(i), entry.name, "Gamepad Sequence"),
+                    createReleaseCallback(static_cast<int>(i), entry.name, "Gamepad Sequence"));
+            }
+            else if (entry.gamepadMainKey != 0 && entry.gamepadMainAction != 0) {
+                const int padModAction = sanitizeModifier(entry.gamepadMainAction, entry.gamepadModAction);
                 PluginLogic::ComboKey padCombo;
                 padCombo.mainKey = entry.gamepadMainKey;
                 padCombo.mainActionType = static_cast<PluginLogic::ActionState>(entry.gamepadMainAction);
-                padCombo.mainTapCount = entry.gamepadMainTapCount;
-                padCombo.modifierKey = entry.gamepadModifierKey;
-                padCombo.modifierActionType = entry.gamepadModifierKey != 0 || entry.gamepadModAction == 3 ?
-                    static_cast<PluginLogic::ActionState>(entry.gamepadModAction) : PluginLogic::ActionState::kIgnored;
+                padCombo.mainTapCount = IsTriggerState(entry.gamepadMainAction) ?
+                    std::clamp(entry.gamepadMainTapCount, 1, 10) : entry.gamepadMainTapCount;
+                padCombo.modifierKey = padModAction == 0 && IsTriggerState(entry.gamepadMainAction) ? 0 : entry.gamepadModifierKey;
+                padCombo.modifierActionType = padCombo.modifierKey != 0 || padModAction == 3 ?
+                    static_cast<PluginLogic::ActionState>(padModAction) : PluginLogic::ActionState::kIgnored;
                 padCombo.modTapCount = entry.gamepadModTapCount;
                 padCombo.tapBeforeHold =
                     entry.gamepadTapHoldOrder ==
@@ -930,6 +1118,84 @@ namespace ActionMenuUI {
         catch (...) {}
     }
 
+    // contracts/actions-json.md: objeto opcional e carregamento tolerante.
+    inline void ParseSequenceJson(
+        const rapidjson::Value& item,
+        const char* member,
+        PluginLogic::SequenceConfig& out,
+        const std::string& actionName,
+        bool isGamepad) {
+
+        out = {};
+        if (!item.HasMember(member) || !item[member].IsObject()) {
+            return;
+        }
+        const auto& obj = item[member];
+        if (obj.HasMember("enabled") && obj["enabled"].IsBool()) {
+            out.enabled = obj["enabled"].GetBool();
+        }
+        if (obj.HasMember("stepGap") && obj["stepGap"].IsNumber()) {
+            out.stepGap = obj["stepGap"].GetFloat();
+        }
+        bool truncated = false;
+        if (obj.HasMember("steps") && obj["steps"].IsArray()) {
+            for (const auto& stepValue : obj["steps"].GetArray()) {
+                if (!stepValue.IsObject() ||
+                    !stepValue.HasMember("key") || !stepValue["key"].IsInt() ||
+                    !stepValue.HasMember("state") || !stepValue["state"].IsInt()) {
+                    continue;
+                }
+                PluginLogic::SequenceStep step;
+                step.key = static_cast<uint32_t>(std::max(stepValue["key"].GetInt(), 0));
+                step.state = stepValue["state"].GetInt();
+                if (stepValue.HasMember("count") && stepValue["count"].IsInt()) {
+                    step.count = stepValue["count"].GetInt();
+                }
+                out.steps.push_back(step);
+            }
+            truncated = out.steps.size() > static_cast<std::size_t>(PluginLogic::kMaxSequenceSteps);
+        }
+        PluginLogic::NormalizeSequence(out);
+
+        const char* device = isGamepad ? "gamepad" : "pc";
+        if (truncated) {
+            logger::warn("[Input Manager] Invalid sequence in action '{}' ({}): {}",
+                actionName, device, "more than 8 steps; truncated to 8.");
+        }
+        if (out.enabled) {
+            const auto validation = PluginLogic::ValidateSequence(out, isGamepad);
+            if (!validation.Ok()) {
+                out.enabled = false;
+                logger::warn("[Input Manager] Invalid sequence in action '{}' ({}): {}",
+                    actionName, device, validation.message);
+            }
+        }
+    }
+
+    inline void WriteSequenceJson(
+        rapidjson::Value& item,
+        const char* member,
+        const PluginLogic::SequenceConfig& config,
+        rapidjson::Document::AllocatorType& allocator) {
+
+        if (!config.enabled && config.steps.empty()) {
+            return;
+        }
+        rapidjson::Value obj(rapidjson::kObjectType);
+        obj.AddMember("enabled", config.enabled, allocator);
+        obj.AddMember("stepGap", config.stepGap, allocator);
+        rapidjson::Value steps(rapidjson::kArrayType);
+        for (const auto& step : config.steps) {
+            rapidjson::Value stepValue(rapidjson::kObjectType);
+            stepValue.AddMember("key", static_cast<int>(step.key), allocator);
+            stepValue.AddMember("state", step.state, allocator);
+            stepValue.AddMember("count", step.count, allocator);
+            steps.PushBack(stepValue, allocator);
+        }
+        obj.AddMember("steps", steps, allocator);
+        item.AddMember(rapidjson::StringRef(member), obj, allocator);
+    }
+
     inline void LoadActionsFromJson() {
         actionList.clear();
         loadedInputFiles.clear();
@@ -979,6 +1245,9 @@ namespace ActionMenuUI {
             if (item.HasMember("useCustomTimings")) entry.useCustomTimings = item["useCustomTimings"].GetBool();
             if (item.HasMember("holdDuration")) entry.holdDuration = item["holdDuration"].GetFloat();
             if (item.HasMember("tapWindow")) entry.tapWindow = item["tapWindow"].GetFloat();
+
+            ParseSequenceJson(item, "pcSequence", entry.pcSequence, actName, false);
+            ParseSequenceJson(item, "gamepadSequence", entry.gamepadSequence, actName, true);
 
             tempLoaded.push_back({ order, entry });
             };
@@ -1060,6 +1329,9 @@ namespace ActionMenuUI {
                         actionObj.AddMember("useCustomTimings", action.useCustomTimings, allocator);
                         actionObj.AddMember("holdDuration", action.holdDuration, allocator);
                         actionObj.AddMember("tapWindow", action.tapWindow, allocator);
+
+                        WriteSequenceJson(actionObj, "pcSequence", action.pcSequence, allocator);
+                        WriteSequenceJson(actionObj, "gamepadSequence", action.gamepadSequence, allocator);
 
                         doc.PushBack(actionObj, allocator);
                     }
@@ -1333,10 +1605,46 @@ namespace ActionMenuUI {
         return s;
     }
 
+    // "×" em UTF-8 (Latin-1, coberto pela fonte padrão do ImGui).
+    inline constexpr const char* kTimesSign = "\xC3\x97";
+
+    inline std::string GetKeyDisplayName(int keyID, bool gamepad) {
+        if (gamepad) {
+            return gamepadKeyNames[GetIndexFromID(keyID, gamepadKeyIDs, static_cast<int>(std::size(gamepadKeyIDs)))];
+        }
+        return pcKeyNames[GetIndexFromID(keyID, pcKeyIDs, static_cast<int>(std::size(pcKeyIDs)))];
+    }
+
+    // "Tap E -> Hold E" / "Tap×2 A -> Press B"
+    inline std::string GetSequenceSummary(const PluginLogic::SequenceConfig& sequence, bool gamepad) {
+        std::string text;
+        for (std::size_t i = 0; i < sequence.steps.size(); ++i) {
+            const auto& step = sequence.steps[i];
+            if (i > 0) text += " -> ";
+            text += GetStateName(step.state);
+            if (step.state == PluginLogic::kStepStateTap && step.count > 1) {
+                text += kTimesSign + std::to_string(step.count);
+            }
+            text += " " + GetKeyDisplayName(static_cast<int>(step.key), gamepad);
+        }
+        return text;
+    }
+
     inline std::string GetActionSummary(const ActionEntry& a) {
         std::string summary = "";
 
-        if (a.pcMainKey != 0) {
+        if (a.pcSequence.enabled && !a.pcSequence.steps.empty()) {
+            summary += GetLoc("common.pc", "PC") + std::string(": ") + GetSequenceSummary(a.pcSequence, false);
+        }
+        else if (a.pcMainKey != 0 && IsTriggerState(a.pcMainAction)) {
+            summary += GetLoc("common.pc", "PC") + std::string(": ");
+            summary += std::string(GetStateName(a.pcMainAction)) + kTimesSign + std::to_string(std::max(a.pcMainTapCount, 1)) +
+                " " + GetKeyDisplayName(a.pcMainKey, false);
+            if (a.pcModifierKey != 0 && (a.pcModAction == 2 || a.pcModAction == 4)) {
+                summary += "  +  " + GetKeyDisplayName(a.pcModifierKey, false) + " (" + GetStateName(a.pcModAction) + ")";
+            }
+        }
+        else if (a.pcMainKey != 0) {
             summary += GetLoc("common.pc", "PC") + std::string(": ");
             int mainIdx = GetIndexFromID(a.pcMainKey, pcKeyIDs, std::size(pcKeyIDs));
             summary += std::string(pcKeyNames[mainIdx]) + " (" + GetStateName(a.pcMainAction) + ")";
@@ -1351,7 +1659,20 @@ namespace ActionMenuUI {
             }
         }
 
-        if (a.gamepadMainKey != 0) {
+        if (a.gamepadSequence.enabled && !a.gamepadSequence.steps.empty()) {
+            if (!summary.empty()) summary += "  |  ";
+            summary += GetLoc("common.pad", "PAD") + std::string(": ") + GetSequenceSummary(a.gamepadSequence, true);
+        }
+        else if (a.gamepadMainKey != 0 && IsTriggerState(a.gamepadMainAction)) {
+            if (!summary.empty()) summary += "  |  ";
+            summary += GetLoc("common.pad", "PAD") + std::string(": ");
+            summary += std::string(GetStateName(a.gamepadMainAction)) + kTimesSign + std::to_string(std::max(a.gamepadMainTapCount, 1)) +
+                " " + GetKeyDisplayName(a.gamepadMainKey, true);
+            if (a.gamepadModifierKey != 0 && (a.gamepadModAction == 2 || a.gamepadModAction == 4)) {
+                summary += "  +  " + GetKeyDisplayName(a.gamepadModifierKey, true) + " (" + GetStateName(a.gamepadModAction) + ")";
+            }
+        }
+        else if (a.gamepadMainKey != 0) {
             if (!summary.empty()) summary += "  |  ";
             summary += GetLoc("common.pad", "PAD") + std::string(": ");
             int mainIdx = GetIndexFromID(a.gamepadMainKey, gamepadKeyIDs, std::size(gamepadKeyIDs));
@@ -1389,6 +1710,12 @@ namespace ActionMenuUI {
         if (action.gamepadModifierKey != 0) {
             int idx = GetIndexFromID(action.gamepadModifierKey, gamepadKeyIDs, std::size(gamepadKeyIDs));
             if (std::string(gamepadKeyNames[idx]) == keyName) return true;
+        }
+        for (const auto& step : action.pcSequence.steps) {
+            if (step.key != 0 && GetKeyDisplayName(static_cast<int>(step.key), false) == keyName) return true;
+        }
+        for (const auto& step : action.gamepadSequence.steps) {
+            if (step.key != 0 && GetKeyDisplayName(static_cast<int>(step.key), true) == keyName) return true;
         }
         return false;
     }
@@ -2413,6 +2740,23 @@ namespace ActionMenuUI {
     }
 
     inline bool HasConflicts(std::string& outErrorMsg) {
+        // Sequência ativa e inválida não pode ser salva (FR-017).
+        for (const auto& action : actionList) {
+            for (const bool gamepad : { false, true }) {
+                const auto& sequence = gamepad ? action.gamepadSequence : action.pcSequence;
+                if (!sequence.enabled) continue;
+                const auto validation = PluginLogic::ValidateSequence(sequence, gamepad);
+                if (!validation.Ok()) {
+                    char errBuf[512];
+                    snprintf(errBuf, sizeof(errBuf),
+                        GetLoc("error.invalid_sequence", "INVALID SEQUENCE: '%s' (%s): %s"),
+                        action.name, gamepad ? "Gamepad" : "PC", validation.message.c_str());
+                    outErrorMsg = errBuf;
+                    return true;
+                }
+            }
+        }
+
         for (size_t i = 0; i < actionList.size(); ++i) {
             for (size_t j = i + 1; j < actionList.size(); ++j) {
                 const auto& a = actionList[i];
@@ -2445,7 +2789,7 @@ namespace ActionMenuUI {
                             int normAct = (!advancedMode && act == 4) ? 2 : act;
 
                             if (normAct == 3) return { 0, 3, 0, gest }; // Gesto ignora a tecla real na checagem cruzada
-                            return { key, normAct, (normAct == 1) ? tap : 1, -1 };
+                            return { key, normAct, (normAct == 1 || normAct == 5 || normAct == 6) ? tap : 1, -1 };
                             };
 
                         K a1 = make_key(aMKey, aMAct, aMTap, -1);
@@ -2467,8 +2811,29 @@ namespace ActionMenuUI {
                         return (match(a1, b1) && match(a2, b2)) || (match(a1, b2) && match(a2, b1));
                     };
 
+                // Sequências (FR-018): passos iguais (tecla, estado, contagem)
+                // conflitam; stepGap não diferencia.
+                if (a.pcSequence.enabled && b.pcSequence.enabled &&
+                    a.pcSequence.steps == b.pcSequence.steps) {
+                    char errBuf[512];
+                    snprintf(errBuf, sizeof(errBuf), GetLoc("error.conflict_pc", "PC CONFLICT: '%s' and '%s' use the exact same keys, states, and tap counts."), a.name, b.name);
+                    outErrorMsg = errBuf;
+                    return true;
+                }
+                if (a.gamepadSequence.enabled && b.gamepadSequence.enabled &&
+                    a.gamepadSequence.steps == b.gamepadSequence.steps) {
+                    char errBuf[512];
+                    snprintf(errBuf, sizeof(errBuf), GetLoc("error.conflict_pad", "GAMEPAD CONFLICT: '%s' and '%s' use the exact same keys, states, and tap counts."), a.name, b.name);
+                    outErrorMsg = errBuf;
+                    return true;
+                }
+
+                // Combos de um dispositivo em modo sequência ficam inativos (F2).
+                const bool pcCombosActive = !a.pcSequence.enabled && !b.pcSequence.enabled;
+                const bool padCombosActive = !a.gamepadSequence.enabled && !b.gamepadSequence.enabled;
+
                 // Check PC configuration
-                if (CheckComboConflict(
+                if (pcCombosActive && CheckComboConflict(
                     a.pcMainKey, a.pcMainAction, a.pcMainTapCount, a.pcModifierKey, a.pcModAction, a.pcModTapCount, a.gestureIndex, a.pcTapHoldOrder,
                     b.pcMainKey, b.pcMainAction, b.pcMainTapCount, b.pcModifierKey, b.pcModAction, b.pcModTapCount, b.gestureIndex, b.pcTapHoldOrder)) {
 
@@ -2479,7 +2844,7 @@ namespace ActionMenuUI {
                 }
 
                 // Check Gamepad configuration
-                if (CheckComboConflict(
+                if (padCombosActive && CheckComboConflict(
                     a.gamepadMainKey, a.gamepadMainAction, a.gamepadMainTapCount, a.gamepadModifierKey, a.gamepadModAction, a.gamepadModTapCount, a.gestureIndex, a.gamepadTapHoldOrder,
                     b.gamepadMainKey, b.gamepadMainAction, b.gamepadMainTapCount, b.gamepadModifierKey, b.gamepadModAction, b.gamepadModTapCount, b.gestureIndex, b.gamepadTapHoldOrder)) {
 
@@ -2493,13 +2858,29 @@ namespace ActionMenuUI {
         return false;
     }
 
+    // Verdadeiro se a ação usa Tap em algum lugar ativo (R2): só então a
+    // janela personalizada é limitada pela janela global de toques.
+    inline bool ActionUsesTap(const ActionEntry& a) {
+        const bool pcComboActive = !a.pcSequence.enabled;
+        const bool padComboActive = !a.gamepadSequence.enabled;
+        return (pcComboActive && (a.pcMainAction == 1 || a.pcModAction == 1)) ||
+            (padComboActive && (a.gamepadMainAction == 1 || a.gamepadModAction == 1)) ||
+            PluginLogic::SequenceUsesTap(a.pcSequence) ||
+            PluginLogic::SequenceUsesTap(a.gamepadSequence);
+    }
+
+    inline bool ActionUsesTrigger(const ActionEntry& a) {
+        return (!a.pcSequence.enabled && IsTriggerState(a.pcMainAction)) ||
+            (!a.gamepadSequence.enabled && IsTriggerState(a.gamepadMainAction));
+    }
+
     inline void EnforceSafeGuards() {
         if (advancedMode) return;
 
         for (size_t i = 0; i < actionList.size(); ++i) {
             auto& a = actionList[i];
 
-            if (a.useCustomTimings && a.tapWindow > globalTapWindow) {
+            if (a.useCustomTimings && ActionUsesTap(a) && a.tapWindow > globalTapWindow) {
                 a.tapWindow = globalTapWindow;
             }
 
@@ -2521,6 +2902,119 @@ namespace ActionMenuUI {
 
             }
         }
+    }
+
+    // Checkbox "Use sequence" do dispositivo. Ao ativar com menos de 2
+    // passos, cria passos vazios para o jogador preencher (FR-017).
+    inline void RenderSequenceToggle(PluginLogic::SequenceConfig& sequence, const char* id) {
+        const std::string label = std::string(GetLoc("action.sequence.use", "Use sequence")) + id;
+        if (ImGuiMCP::Checkbox(label.c_str(), &sequence.enabled) && sequence.enabled) {
+            while (sequence.steps.size() < static_cast<std::size_t>(PluginLogic::kMinSequenceSteps)) {
+                sequence.steps.push_back({});
+            }
+        }
+    }
+
+    // Editor de passos de uma sequência (FR-017).
+    inline void RenderSequenceEditor(PluginLogic::SequenceConfig& sequence, bool gamepad) {
+        const char* const* names = gamepad ? gamepadKeyNames : pcKeyNames;
+        const int* ids = gamepad ? gamepadKeyIDs : pcKeyIDs;
+        const int keyCount = gamepad ?
+            static_cast<int>(std::size(gamepadKeyIDs)) :
+            static_cast<int>(std::size(pcKeyIDs));
+        static constexpr int kStepStates[] = {
+            PluginLogic::kStepStateTap,
+            PluginLogic::kStepStateHold,
+            PluginLogic::kStepStatePress
+        };
+
+        ImGuiMCP::PushID(gamepad ? "padSequence" : "pcSequence");
+        int removeIndex = -1;
+        int swapIndex = -1;  // troca idx com idx + 1
+        const int stepCount = static_cast<int>(sequence.steps.size());
+        for (int idx = 0; idx < stepCount; ++idx) {
+            auto& step = sequence.steps[static_cast<std::size_t>(idx)];
+            ImGuiMCP::PushID(idx);
+
+            ImGuiMCP::Text("%d.", idx + 1);
+            ImGuiMCP::SameLine();
+            int keyIdx = GetIndexFromID(static_cast<int>(step.key), ids, keyCount);
+            ImGuiMCP::SetNextItemWidth(170.0f);
+            if (SearchableCombo("##seqKey", &keyIdx, names, keyCount)) {
+                step.key = static_cast<uint32_t>(ids[keyIdx]);
+            }
+
+            ImGuiMCP::SameLine();
+            ImGuiMCP::SetNextItemWidth(100.0f);
+            if (ImGuiMCP::BeginCombo("##seqState", GetStateName(step.state))) {
+                for (int state : kStepStates) {
+                    if (ImGuiMCP::Selectable(GetStateName(state), step.state == state)) {
+                        step.state = state;
+                        if (state != PluginLogic::kStepStateTap) step.count = 1;
+                    }
+                }
+                ImGuiMCP::EndCombo();
+            }
+
+            if (step.state == PluginLogic::kStepStateTap) {
+                ImGuiMCP::SameLine();
+                ImGuiMCP::SetNextItemWidth(90.0f);
+                const std::string countLabel = std::string(GetLoc("action.count", "Count")) + "##seqCount";
+                ImGuiMCP::InputInt(countLabel.c_str(), &step.count);
+                step.count = std::clamp(step.count, 1, PluginLogic::kMaxSequenceStepCount);
+            }
+
+            ImGuiMCP::SameLine();
+            ImGuiMCP::BeginDisabled(idx == 0);
+            if (ImGuiMCP::Button((std::string(GetLoc("common.move_up", "Move Up")) + "##seqUp").c_str())) swapIndex = idx - 1;
+            ImGuiMCP::EndDisabled();
+            ImGuiMCP::SameLine();
+            ImGuiMCP::BeginDisabled(idx == stepCount - 1);
+            if (ImGuiMCP::Button((std::string(GetLoc("common.move_down", "Move Down")) + "##seqDown").c_str())) swapIndex = idx;
+            ImGuiMCP::EndDisabled();
+            ImGuiMCP::SameLine();
+            if (ImGuiMCP::Button((std::string(GetLoc("common.delete", "Delete")) + "##seqDel").c_str())) removeIndex = idx;
+
+            ImGuiMCP::PopID();
+        }
+
+        if (swapIndex >= 0 && swapIndex + 1 < stepCount) {
+            std::swap(
+                sequence.steps[static_cast<std::size_t>(swapIndex)],
+                sequence.steps[static_cast<std::size_t>(swapIndex) + 1]);
+        }
+        if (removeIndex >= 0 && removeIndex < stepCount) {
+            sequence.steps.erase(sequence.steps.begin() + removeIndex);
+        }
+
+        ImGuiMCP::BeginDisabled(sequence.steps.size() >= static_cast<std::size_t>(PluginLogic::kMaxSequenceSteps));
+        if (ImGuiMCP::Button(GetLoc("action.sequence.add_step", "Add Step"))) {
+            sequence.steps.push_back({});
+        }
+        ImGuiMCP::EndDisabled();
+
+        ImGuiMCP::SetNextItemWidth(150.0f);
+        ImGuiMCP::SliderFloat(
+            GetLoc("action.sequence.step_gap", "Max time between steps"),
+            &sequence.stepGap, 0.0f, PluginLogic::kMaxSequenceStepGap, "%.2f s");
+        if (sequence.stepGap > 0.0f && sequence.stepGap < PluginLogic::kMinSequenceStepGap) {
+            sequence.stepGap = PluginLogic::kMinSequenceStepGap;
+        }
+        ImGuiMCP::TextDisabled("%s", GetLoc("action.sequence.gap_hint", "0 = tap window"));
+
+        const auto validation = PluginLogic::ValidateSequence(sequence, gamepad);
+        if (!validation.Ok()) {
+            ImGuiMCP::TextColored({ 1.0f, 0.3f, 0.3f, 1.0f }, "%s", validation.message.c_str());
+        }
+        ImGuiMCP::PopID();
+    }
+
+    // Main 5/6 (Down/Up): contador 1..10 (FR-001, FR-006).
+    inline void RenderTriggerCount(int& count, const char* id) {
+        ImGuiMCP::SetNextItemWidth(140.0f);
+        const std::string label = std::string(GetLoc("action.count", "Count")) + id;
+        ImGuiMCP::InputInt(label.c_str(), &count);
+        count = std::clamp(count, 1, 10);
     }
 
     inline void RenderMenu() {
@@ -2683,8 +3177,9 @@ namespace ActionMenuUI {
                     return mOk && modOk;
                     };
 
-                bool pcOk = (action.pcMainKey == 0) || checkValidity(action.pcMainAction, action.pcModAction);
-                bool padOk = (action.gamepadMainKey == 0) || checkValidity(action.gamepadMainAction, action.gamepadModAction);
+                // Dispositivo em modo sequência: o combo fica inativo (F2).
+                bool pcOk = action.pcSequence.enabled || (action.pcMainKey == 0) || checkValidity(action.pcMainAction, action.pcModAction);
+                bool padOk = action.gamepadSequence.enabled || (action.gamepadMainKey == 0) || checkValidity(action.gamepadMainAction, action.gamepadModAction);
 
                 if (!pcOk || !padOk) {
                     hasStateWarning = true;
@@ -2768,8 +3263,17 @@ namespace ActionMenuUI {
                 ImGuiMCP::TextColored({ 0.5f, 0.8f, 1.0f, 1.0f }, "%s", GetLoc("action.pc_header", "Keyboard and Mouse"));
                 bool canGesturePC = (action.pcMainAction == 2 || action.pcMainAction == 4);
                 if (!canGesturePC && action.pcModAction == 3) action.pcModAction = 0;
+                // Down/Up: modificador só Ignore/Hold/Press (R3).
+                if (IsTriggerState(action.pcMainAction) && action.pcModAction == 1) {
+                    action.pcModAction = 0;
+                    action.pcModifierKey = 0;
+                }
 
-                if (ImGuiMCP::BeginTable("PCTable", 2, ImGuiMCP::ImGuiTableFlags_BordersInnerH)) {
+                RenderSequenceToggle(action.pcSequence, "##pcUseSeq");
+                if (action.pcSequence.enabled) {
+                    RenderSequenceEditor(action.pcSequence, false);
+                }
+                else if (ImGuiMCP::BeginTable("PCTable", 2, ImGuiMCP::ImGuiTableFlags_BordersInnerH)) {
                     ImGuiMCP::TableSetupColumn(GetLoc("action.col_key", "Key / Trigger"), ImGuiMCP::ImGuiTableColumnFlags_WidthFixed, 200.0f);
                     ImGuiMCP::TableSetupColumn(GetLoc("action.col_state", "State"), ImGuiMCP::ImGuiTableColumnFlags_WidthStretch);
 
@@ -2786,7 +3290,7 @@ namespace ActionMenuUI {
                     if (action.pcMainKey == 0) action.pcMainAction = 0;
                     ImGuiMCP::BeginDisabled(action.pcMainKey == 0);
                     if (ImGuiMCP::BeginCombo("##pcMAct", GetStateName(action.pcMainAction))) {
-                        for (int s = 0; s < 5; ++s) {
+                        for (int s = 0; s < 7; ++s) {
                             if (s == 3) continue; // Pula o gesto no Main
                             if (ImGuiMCP::Selectable(GetStateName(s), action.pcMainAction == s)) action.pcMainAction = s;
                         }
@@ -2797,6 +3301,9 @@ namespace ActionMenuUI {
                         const std::string tapsLabel = std::string(GetLoc("action.taps", "Taps")) + "##pcMainTap";
                         ImGuiMCP::InputInt(tapsLabel.c_str(), &action.pcMainTapCount);
                         if (action.pcMainTapCount < 1) action.pcMainTapCount = 1;
+                    }
+                    else if (IsTriggerState(action.pcMainAction)) {
+                        RenderTriggerCount(action.pcMainTapCount, "##pcMainCount");
                     }
                     ImGuiMCP::EndDisabled();
 
@@ -2829,6 +3336,7 @@ namespace ActionMenuUI {
                     if (ImGuiMCP::BeginCombo("##pcModAct", GetStateName(action.pcModAction))) {
                         for (int s = 0; s < 5; ++s) {
                             if (!canGesturePC && s == 3) continue;
+                            if (IsTriggerState(action.pcMainAction) && s == 1) continue;
                             if (ImGuiMCP::Selectable(GetStateName(s), action.pcModAction == s)) {
                                 action.pcModAction = s;
                                 if (s == 0) action.pcModifierKey = 0;
@@ -2848,10 +3356,13 @@ namespace ActionMenuUI {
                         ImGuiMCP::InputInt(tapsLabel.c_str(), &action.pcModTapCount);
                         if (action.pcModTapCount < 1) action.pcModTapCount = 1;
                     }
+                    if (IsTriggerState(action.pcMainAction)) {
+                        ImGuiMCP::TextDisabled("%s", GetLoc("action.trigger_mod_invalid", "Down/Up accept only Press or Hold as modifier."));
+                    }
                     ImGuiMCP::EndTable();
                 }
 
-                    if (IsTapHoldPair(
+                    if (!action.pcSequence.enabled && IsTapHoldPair(
                             action.pcMainAction,
                             action.pcModAction)) {
                         RenderTapHoldOrderSelector(
@@ -2866,8 +3377,17 @@ namespace ActionMenuUI {
                 ImGuiMCP::TextColored({ 0.5f, 1.0f, 0.5f, 1.0f }, "%s", GetLoc("action.pad_header", "Gamepad"));
                 bool canGesturePad = (action.gamepadMainAction == 2 || action.gamepadMainAction == 4);
                 if (!canGesturePad && action.gamepadModAction == 3) action.gamepadModAction = 0;
+                // Down/Up: modificador só Ignore/Hold/Press (R3).
+                if (IsTriggerState(action.gamepadMainAction) && action.gamepadModAction == 1) {
+                    action.gamepadModAction = 0;
+                    action.gamepadModifierKey = 0;
+                }
 
-                if (ImGuiMCP::BeginTable("PadTable", 2, ImGuiMCP::ImGuiTableFlags_BordersInnerH)) {
+                RenderSequenceToggle(action.gamepadSequence, "##padUseSeq");
+                if (action.gamepadSequence.enabled) {
+                    RenderSequenceEditor(action.gamepadSequence, true);
+                }
+                else if (ImGuiMCP::BeginTable("PadTable", 2, ImGuiMCP::ImGuiTableFlags_BordersInnerH)) {
                     ImGuiMCP::TableSetupColumn(GetLoc("action.col_key", "Key / Trigger"), ImGuiMCP::ImGuiTableColumnFlags_WidthFixed, 200.0f);
                     ImGuiMCP::TableSetupColumn(GetLoc("action.col_state", "State"), ImGuiMCP::ImGuiTableColumnFlags_WidthStretch);
 
@@ -2884,7 +3404,7 @@ namespace ActionMenuUI {
                     if (action.gamepadMainKey == 0) action.gamepadMainAction = 0;
                     ImGuiMCP::BeginDisabled(action.gamepadMainKey == 0);
                     if (ImGuiMCP::BeginCombo("##padMAct", GetStateName(action.gamepadMainAction))) {
-                        for (int s = 0; s < 5; ++s) {
+                        for (int s = 0; s < 7; ++s) {
                             if (s == 3) continue;
                             if (ImGuiMCP::Selectable(GetStateName(s), action.gamepadMainAction == s)) action.gamepadMainAction = s;
                         }
@@ -2895,6 +3415,9 @@ namespace ActionMenuUI {
                         const std::string tapsLabel = std::string(GetLoc("action.taps", "Taps")) + "##padMainTap";
                         ImGuiMCP::InputInt(tapsLabel.c_str(), &action.gamepadMainTapCount);
                         if (action.gamepadMainTapCount < 1) action.gamepadMainTapCount = 1;
+                    }
+                    else if (IsTriggerState(action.gamepadMainAction)) {
+                        RenderTriggerCount(action.gamepadMainTapCount, "##padMainCount");
                     }
                     ImGuiMCP::EndDisabled();
 
@@ -2927,6 +3450,7 @@ namespace ActionMenuUI {
                     if (ImGuiMCP::BeginCombo("##padModAct", GetStateName(action.gamepadModAction))) {
                         for (int s = 0; s < 5; ++s) {
                             if (!canGesturePad && s == 3) continue;
+                            if (IsTriggerState(action.gamepadMainAction) && s == 1) continue;
                             if (ImGuiMCP::Selectable(GetStateName(s), action.gamepadModAction == s)) {
                                 action.gamepadModAction = s;
                                 if (s == 0) action.gamepadModifierKey = 0;
@@ -2954,10 +3478,13 @@ namespace ActionMenuUI {
                         ImGuiMCP::SameLine();
                         ImGuiMCP::RadioButton(GetLoc("action.right", "Right##padStick"), &action.gamepadGestureStick, 1);
                     }
+                    if (IsTriggerState(action.gamepadMainAction)) {
+                        ImGuiMCP::TextDisabled("%s", GetLoc("action.trigger_mod_invalid", "Down/Up accept only Press or Hold as modifier."));
+                    }
                     ImGuiMCP::EndTable();
                 }
 
-                    if (IsTapHoldPair(
+                    if (!action.gamepadSequence.enabled && IsTapHoldPair(
                             action.gamepadMainAction,
                             action.gamepadModAction)) {
                         RenderTapHoldOrderSelector(
@@ -2982,6 +3509,7 @@ namespace ActionMenuUI {
                 ImGuiMCP::PopItemWidth(); ImGuiMCP::SameLine();
                 ImGuiMCP::PushItemWidth(300.0f);
                 ImGuiMCP::InputFloat("##TapInput", &tempTap, 0.01f, 0.0f, "%.2f");
+                tempTap = std::max(tempTap, 0.01f);
                 ImGuiMCP::PopItemWidth();
 
                 ImGuiMCP::PushItemWidth(150.0f);
@@ -2989,10 +3517,20 @@ namespace ActionMenuUI {
                 ImGuiMCP::PopItemWidth(); ImGuiMCP::SameLine();
                 ImGuiMCP::PushItemWidth(300.0f);
                 ImGuiMCP::InputFloat("##HoldInput", &tempHold, 0.01f, 0.0f, "%.2f");
+                tempHold = std::max(tempHold, 0.01f);
                 ImGuiMCP::PopItemWidth();
                 ImGuiMCP::EndDisabled();
 
                 if (action.useCustomTimings) { action.holdDuration = tempHold; action.tapWindow = tempTap; }
+
+                // Princípio V: avisar quando a janela de Down/Up foi limitada
+                // pela janela global porque a ação também usa Tap (R2).
+                if (!advancedMode && action.useCustomTimings &&
+                    ActionUsesTap(action) && ActionUsesTrigger(action) &&
+                    action.tapWindow >= globalTapWindow) {
+                    ImGuiMCP::TextColored({ 1.0f, 0.8f, 0.2f, 1.0f }, "%s",
+                        GetLoc("action.trigger_window_clamped", "Window limited to the global tap window because this action also uses Tap."));
+                }
                 ImGuiMCP::Spacing(); ImGuiMCP::Separator(); ImGuiMCP::Spacing();
 
                 if (!activeListeners.empty()) {
@@ -3011,7 +3549,7 @@ namespace ActionMenuUI {
                             if (validList.empty()) return anyLabel;
                             std::string res = "";
                             for (size_t k = 0; k < validList.size(); ++k) {
-                                if (validList[k] >= 0 && validList[k] <= 4) {
+                                if (validList[k] >= 0 && validList[k] <= 6) {
                                     res += GetStateName(validList[k]);
                                     if (k < validList.size() - 1) res += ", ";
                                 }
